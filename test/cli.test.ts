@@ -1,0 +1,344 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  authFilePath,
+  configDir,
+  getValidStoredAuth,
+  loginWithBrowser,
+  resolveConfig,
+  type CliConfig,
+} from '../src/auth';
+import {
+  downloadProduct,
+  filenameFromContentDisposition,
+  resolveDownloadPath,
+  resolveLibraryItem,
+  resolveRelease,
+  safeFilename,
+  type LibraryItem,
+  type Release,
+} from '../src/api';
+import { formatBytes, parseArgs, renderTable, tokenizeShellLine } from '../src/cli';
+
+function libraryItem(overrides: Partial<LibraryItem>): LibraryItem {
+  return {
+    entitlementId: 'entitlement',
+    productId: 1,
+    title: 'Example Plugin',
+    slug: 'example-plugin',
+    iconUrl: null,
+    authorName: 'Author',
+    authorHref: '/author',
+    isFree: true,
+    priceCents: 0,
+    source: 'purchase',
+    status: 'active',
+    acquiredAt: '2025-01-01T00:00:00.000Z',
+    latestRelease: null,
+    hasDownload: true,
+    ...overrides,
+  };
+}
+
+function release(overrides: Partial<Release>): Release {
+  return {
+    id: 'release-1',
+    version: '1.0.0',
+    title: null,
+    channel: 'stable',
+    publishedAt: '2025-01-01T00:00:00.000Z',
+    files: [],
+    ...overrides,
+  };
+}
+
+describe('endpoint configuration', () => {
+  test('rejects plaintext non-loopback API URLs', () => {
+    expect(() => resolveConfig({ apiUrl: 'http://api.example.com/v1', clientId: 'ds_test' })).toThrow('must use https');
+    expect(resolveConfig({ apiUrl: 'http://127.0.0.1:4000/v1', clientId: 'ds_test' }).apiUrl).toBe('http://127.0.0.1:4000/v1');
+  });
+});
+
+describe('argument parsing', () => {
+  test('parses commands, positional arguments, and flags', () => {
+    expect(parseArgs(['download', 'my-plugin', '--release=1.2.3', '--output', 'downloads', '--force'])).toEqual({
+      command: 'download',
+      positional: ['my-plugin'],
+      flags: { release: '1.2.3', output: 'downloads', force: true },
+    });
+  });
+
+  test('supports short aliases', () => {
+    const parsed = parseArgs(['download', 'plugin', '-o', 'out.jar', '-f']);
+    expect(parsed.flags.output).toBe('out.jar');
+    expect(parsed.flags.force).toBe(true);
+  });
+
+  test('rejects unknown flags', () => {
+    expect(() => parseArgs(['--wat'])).toThrow('Unknown option');
+  });
+});
+
+describe('interactive shell tokenization', () => {
+  test('splits whitespace and preserves quoted spaces', () => {
+    expect(tokenizeShellLine('download "my plugin" --output "my downloads"')).toEqual([
+      'download',
+      'my plugin',
+      '--output',
+      'my downloads',
+    ]);
+  });
+
+  test('keeps Windows path backslashes literal', () => {
+    expect(tokenizeShellLine('download plugin -o "C:\Users\me\Downloads"')).toEqual([
+      'download',
+      'plugin',
+      '-o',
+      'C:\Users\me\Downloads',
+    ]);
+  });
+
+  test('rejects unclosed quotes', () => {
+    expect(() => tokenizeShellLine('download "plugin')).toThrow('Unclosed quote');
+  });
+});
+
+describe('formatting and pure helpers', () => {
+  test('formats bytes using binary units', () => {
+    expect(formatBytes(0)).toBe('0 B');
+    expect(formatBytes(1023)).toBe('1023 B');
+    expect(formatBytes(1024)).toBe('1.00 KiB');
+    expect(formatBytes(5 * 1024 * 1024)).toBe('5.00 MiB');
+  });
+
+  test('renders aligned tables', () => {
+    expect(renderTable(['A', 'BB'], [['1', 'x'], ['22', 'y']])).toBe([
+      'A   BB',
+      '--  --',
+      '1   x',
+      '22  y',
+    ].join('\n'));
+  });
+
+  test('parses content disposition filenames', () => {
+    expect(filenameFromContentDisposition('attachment; filename="plugin.jar"')).toBe('plugin.jar');
+    expect(filenameFromContentDisposition("attachment; filename*=UTF-8''hello%20world.zip")).toBe('hello world.zip');
+  });
+
+  test('sanitizes filenames for cross-platform paths', () => {
+    expect(safeFilename('a/b\\c:d*e?f"g<h>i|j.jar')).toBe('a-b-c-d-e-f-g-h-i-j.jar');
+    expect(safeFilename('CON')).toBe('-CON');
+    expect(safeFilename('name.')).toBe('name');
+    expect(safeFilename('')).toBe('devstand-download.bin');
+  });
+});
+
+describe('library and release resolution', () => {
+  const items = [
+    libraryItem({ productId: 10, slug: 'alpha', title: 'Alpha' }),
+    libraryItem({ productId: 20, slug: 'beta-tools', title: 'Beta Tools' }),
+  ];
+
+  test('resolves numeric ids and exact slugs', () => {
+    expect(resolveLibraryItem(items, '10').slug).toBe('alpha');
+    expect(resolveLibraryItem(items, 'beta-tools').productId).toBe(20);
+  });
+
+  test('resolves unique partial matches', () => {
+    expect(resolveLibraryItem(items, 'tools').productId).toBe(20);
+  });
+
+  test('rejects unknown products', () => {
+    expect(() => resolveLibraryItem(items, 'missing')).toThrow('No library product matches');
+  });
+
+  test('resolves releases by id or version', () => {
+    const releases = [release({ id: 'abc', version: '1.0.0' }), release({ id: 'def', version: '1.1.0' })];
+    expect(resolveRelease(releases, 'abc')?.version).toBe('1.0.0');
+    expect(resolveRelease(releases, '1.1.0')?.id).toBe('def');
+  });
+});
+
+describe('download paths', () => {
+  test('uses the server filename in an output directory', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'devstand-cli-test-'));
+    try {
+      expect(await resolveDownloadPath(directory, 'plugin.jar')).toBe(join(directory, 'plugin.jar'));
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('downloadProduct', () => {
+  let temporaryConfigRoot: string | null = null;
+  let previousAppData: string | undefined;
+  let previousXdgConfigHome: string | undefined;
+
+  afterEach(async () => {
+    if (previousAppData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = previousAppData;
+    if (previousXdgConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = previousXdgConfigHome;
+    if (temporaryConfigRoot) await rm(temporaryConfigRoot, { recursive: true, force: true });
+    temporaryConfigRoot = null;
+  });
+
+  test('streams a release file and refuses to overwrite without --force', async () => {
+    temporaryConfigRoot = await mkdtemp(join(tmpdir(), 'devstand-cli-download-config-'));
+    previousAppData = process.env.APPDATA;
+    previousXdgConfigHome = process.env.XDG_CONFIG_HOME;
+    process.env.APPDATA = temporaryConfigRoot;
+    process.env.XDG_CONFIG_HOME = temporaryConfigRoot;
+
+    const outputRoot = await mkdtemp(join(tmpdir(), 'devstand-cli-downloads-'));
+    const downloadServer = createServer((request, response) => {
+      if (request.url !== '/app/library/10/download' || request.headers.authorization !== 'Bearer access-token') {
+        response.writeHead(404).end();
+        return;
+      }
+      response.writeHead(200, {
+        'content-type': 'application/java-archive',
+        'content-disposition': 'attachment; filename="plugin.jar"',
+      });
+      response.end('jar-bytes');
+    });
+    await listen(downloadServer);
+    const port = (downloadServer.address() as AddressInfo).port;
+
+    try {
+      await mkdir(configDir(), { recursive: true });
+      await writeFile(authFilePath(), JSON.stringify({
+        version: 1,
+        apiUrl: `http://127.0.0.1:${port}`,
+        authUrl: 'https://www.devstand.com/oauth/authorize',
+        clientId: 'ds_test_client',
+        scope: 'profile.read library.read library.download',
+        accessToken: 'access-token',
+        accessTokenExpiresAt: Date.now() + 60_000,
+        refreshToken: 'refresh-token',
+        refreshTokenExpiresAt: Date.now() + 60_000,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }));
+
+      const downloaded = await downloadProduct({ productId: 10, output: outputRoot });
+      expect(downloaded.path).toBe(join(outputRoot, 'plugin.jar'));
+      expect(downloaded.bytes).toBe(9);
+      expect(await readFile(downloaded.path, 'utf8')).toBe('jar-bytes');
+      expect((await readdir(outputRoot)).filter((name) => name.includes('.part-'))).toEqual([]);
+
+      await expect(downloadProduct({ productId: 10, output: outputRoot })).rejects.toThrow('File already exists');
+      expect(await readFile(downloaded.path, 'utf8')).toBe('jar-bytes');
+    } finally {
+      await close(downloadServer);
+      await rm(outputRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('OAuth loopback login and refresh rotation', () => {
+  let temporaryConfigRoot: string | null = null;
+  let previousAppData: string | undefined;
+  let previousXdgConfigHome: string | undefined;
+
+  afterEach(async () => {
+    if (previousAppData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = previousAppData;
+    if (previousXdgConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = previousXdgConfigHome;
+    if (temporaryConfigRoot) await rm(temporaryConfigRoot, { recursive: true, force: true });
+    temporaryConfigRoot = null;
+  });
+
+  test('stores login tokens and rotates the refresh token', async () => {
+    temporaryConfigRoot = await mkdtemp(join(tmpdir(), 'devstand-cli-auth-'));
+    previousAppData = process.env.APPDATA;
+    previousXdgConfigHome = process.env.XDG_CONFIG_HOME;
+    process.env.APPDATA = temporaryConfigRoot;
+    process.env.XDG_CONFIG_HOME = temporaryConfigRoot;
+
+    const tokenRequests: URLSearchParams[] = [];
+    const tokenServer = createServer((request, response) => {
+      if (request.method !== 'POST' || request.url !== '/oauth/token') {
+        response.writeHead(404).end();
+        return;
+      }
+      let body = '';
+      request.on('data', (chunk) => {
+        body += chunk;
+      });
+      request.on('end', () => {
+        tokenRequests.push(new URLSearchParams(body));
+        const index = tokenRequests.length;
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({
+          access_token: `access-${index}`,
+          token_type: 'Bearer',
+          expires_in: 3600,
+          refresh_token: `refresh-${index}`,
+          scope: 'profile.read library.read library.download',
+        }));
+      });
+    });
+    await listen(tokenServer);
+    const port = (tokenServer.address() as AddressInfo).port;
+
+    const config: CliConfig = {
+      apiUrl: `http://127.0.0.1:${port}`,
+      authUrl: 'https://www.devstand.com/oauth/authorize',
+      clientId: 'ds_test_client',
+    };
+
+    try {
+      const loginPromise = loginWithBrowser(config, {
+        noOpen: true,
+        onAuthorizationUrl(url) {
+          const authorize = new URL(url);
+          const redirectUri = authorize.searchParams.get('redirect_uri');
+          const state = authorize.searchParams.get('state');
+          expect(redirectUri).toBeTruthy();
+          expect(state).toBeTruthy();
+          setTimeout(() => {
+            void fetch(`${redirectUri}?code=test-code&state=${state}`);
+          }, 10);
+        },
+      });
+
+      const stored = await loginPromise;
+      expect(stored.accessToken).toBe('access-1');
+      expect(stored.refreshToken).toBe('refresh-1');
+      expect(tokenRequests[0]?.get('grant_type')).toBe('authorization_code');
+      expect(tokenRequests[0]?.get('client_secret')).toBeNull();
+      expect(tokenRequests[0]?.get('code_verifier')).toBeTruthy();
+
+      const file = authFilePath();
+      const saved = JSON.parse(await readFile(file, 'utf8')) as { accessTokenExpiresAt: number };
+      saved.accessTokenExpiresAt = Date.now() - 1000;
+      await writeFile(file, JSON.stringify(saved));
+
+      const refreshed = await getValidStoredAuth();
+      expect(refreshed.accessToken).toBe('access-2');
+      expect(refreshed.refreshToken).toBe('refresh-2');
+      expect(tokenRequests[1]?.get('grant_type')).toBe('refresh_token');
+      expect(tokenRequests[1]?.get('refresh_token')).toBe('refresh-1');
+    } finally {
+      await close(tokenServer);
+    }
+  });
+});
+
+function listen(server: Server): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+}
+
+function close(server: Server): Promise<void> {
+  return new Promise((resolve) => server.close(() => resolve()));
+}

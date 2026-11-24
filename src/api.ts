@@ -1,0 +1,225 @@
+import { createWriteStream } from 'node:fs';
+import { mkdir, rename, rm, stat } from 'node:fs/promises';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { Readable, Transform } from 'node:stream';
+import { CliError, getValidStoredAuth, parseErrorMessage, type StoredAuth } from './auth';
+
+export type Profile = {
+  id: string;
+  name: string;
+  email: string;
+  image: string | null;
+};
+
+export type LibraryItem = {
+  entitlementId: string;
+  productId: number;
+  title: string;
+  slug: string;
+  iconUrl: string | null;
+  authorName: string;
+  authorHref: string;
+  isFree: boolean;
+  priceCents: number | null;
+  source: string;
+  status: string;
+  acquiredAt: string;
+  latestRelease: { id: string; version: string } | null;
+  hasDownload: boolean;
+};
+
+export type ReleaseFile = {
+  id: string;
+  filename: string;
+  sizeBytes: number;
+  contentType: string | null;
+};
+
+export type Release = {
+  id: string;
+  version: string;
+  title: string | null;
+  channel: string;
+  publishedAt: string | null;
+  files: ReleaseFile[];
+};
+
+async function apiFetch(path: string, init?: RequestInit): Promise<{ response: Response; auth: StoredAuth }> {
+  const auth = await getValidStoredAuth();
+  const response = await fetch(`${auth.apiUrl}${path}`, {
+    ...init,
+    headers: {
+      authorization: `Bearer ${auth.accessToken}`,
+      ...(init?.headers ?? {}),
+    },
+  });
+  return { response, auth };
+}
+
+async function apiJson<T>(path: string): Promise<T> {
+  const { response } = await apiFetch(path);
+  if (!response.ok) {
+    if (response.status === 401) throw new CliError('Your Devstand session was rejected. Run devstand login again.');
+    throw new CliError(await parseErrorMessage(response));
+  }
+  return (await response.json()) as T;
+}
+
+export async function getProfile(): Promise<Profile> {
+  return apiJson<Profile>('/app/me');
+}
+
+export async function getLibrary(): Promise<LibraryItem[]> {
+  const body = await apiJson<{ items: LibraryItem[] }>('/app/library');
+  return body.items;
+}
+
+export async function getReleases(productId: number): Promise<Release[]> {
+  const body = await apiJson<{ releases: Release[] }>(`/app/library/${productId}/releases`);
+  return body.releases;
+}
+
+export function resolveLibraryItem(items: LibraryItem[], query: string): LibraryItem {
+  const trimmed = query.trim();
+  if (!trimmed) throw new CliError('Product is required.');
+
+  const numericId = Number(trimmed);
+  const lowered = trimmed.toLowerCase();
+  const exact = items.filter((item) =>
+    Number.isInteger(numericId) && item.productId === numericId
+      ? true
+      : item.slug.toLowerCase() === lowered,
+  );
+  if (exact.length === 1) return exact[0]!;
+  if (exact.length > 1) throw new CliError(`More than one product matches "${query}". Use its numeric product ID.`);
+
+  const partial = items.filter(
+    (item) => item.slug.toLowerCase().includes(lowered) || item.title.toLowerCase().includes(lowered),
+  );
+  if (partial.length === 1) return partial[0]!;
+  if (partial.length > 1) {
+    const matches = partial.map((item) => `${item.slug} (${item.productId})`).join(', ');
+    throw new CliError(`More than one product matches "${query}": ${matches}`);
+  }
+  throw new CliError(`No library product matches "${query}". Run devstand library to see available products.`);
+}
+
+export function resolveRelease(releases: Release[], query: string | undefined): Release | undefined {
+  if (!query) return undefined;
+  const trimmed = query.trim();
+  const matches = releases.filter(
+    (release) => release.id === trimmed || release.version.toLowerCase() === trimmed.toLowerCase(),
+  );
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length > 1) throw new CliError(`More than one release matches "${query}". Use the release ID.`);
+  throw new CliError(`No release matches "${query}". Run devstand releases for this product.`);
+}
+
+export function filenameFromContentDisposition(value: string | null): string | null {
+  if (!value) return null;
+  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(value);
+  if (encoded?.[1]) {
+    try {
+      return decodeURIComponent(encoded[1].trim().replace(/^"|"$/g, ''));
+    } catch {
+      return null;
+    }
+  }
+  const plain = /filename="?([^";]+)"?/i.exec(value);
+  return plain?.[1]?.trim() || null;
+}
+
+export function safeFilename(filename: string): string {
+  const withoutUnsafeCharacters = filename.replace(/[\\/:*?"<>|]/g, '-');
+  const withoutControlCharacters = [...withoutUnsafeCharacters]
+    .filter((character) => character.charCodeAt(0) >= 32)
+    .join('');
+  let cleaned = withoutControlCharacters.trim().replace(/[. ]+$/g, '');
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(cleaned)) cleaned = `-${cleaned}`;
+  return cleaned || 'devstand-download.bin';
+}
+
+function looksLikeDirectory(path: string): boolean {
+  return path.endsWith('/') || path.endsWith('\\');
+}
+
+async function isExistingDirectory(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveDownloadPath(output: string | undefined, filename: string): Promise<string> {
+  const safeName = safeFilename(filename);
+  if (!output) return resolve(process.cwd(), safeName);
+  const expanded = isAbsolute(output) ? output : resolve(process.cwd(), output);
+  if (looksLikeDirectory(output) || (await isExistingDirectory(expanded))) {
+    return join(expanded, safeName);
+  }
+  return expanded;
+}
+
+export type DownloadedFile = {
+  path: string;
+  filename: string;
+  bytes: number;
+  releaseId: string | null;
+};
+
+export async function downloadProduct(input: {
+  productId: number;
+  releaseId?: string;
+  output?: string;
+  force?: boolean;
+}): Promise<DownloadedFile> {
+  const query = input.releaseId ? `?release=${encodeURIComponent(input.releaseId)}` : '';
+  const { response } = await apiFetch(`/app/library/${input.productId}/download${query}`);
+  if (!response.ok) {
+    if (response.status === 401) throw new CliError('Your Devstand session was rejected. Run devstand login again.');
+    throw new CliError(await parseErrorMessage(response));
+  }
+
+  const filename = safeFilename(
+    filenameFromContentDisposition(response.headers.get('content-disposition')) ?? `product-${input.productId}.bin`,
+  );
+  const path = await resolveDownloadPath(input.output, filename);
+  if (!input.force && (await stat(path).catch(() => null))) {
+    throw new CliError(`File already exists: ${path}. Pass --force to overwrite it.`);
+  }
+  await mkdir(dirname(path), { recursive: true });
+
+  let bytes = 0;
+  const counter = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      bytes += chunk.byteLength;
+      callback(null, chunk);
+    },
+  });
+  const temporaryPath = `${path}.part-${process.pid}`;
+
+  try {
+    if (response.body) {
+      const source = Readable.fromWeb(response.body as unknown as import('node:stream/web').ReadableStream);
+      await pipeline(source, counter, createWriteStream(temporaryPath));
+    } else {
+      const buffer = Buffer.from(await response.arrayBuffer());
+      bytes = buffer.byteLength;
+      await pipeline(Readable.from(buffer), createWriteStream(temporaryPath));
+    }
+    if (input.force) await rm(path, { force: true });
+    await rename(temporaryPath, path);
+  } catch (error) {
+    await rm(temporaryPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+
+  return {
+    path,
+    filename,
+    bytes,
+    releaseId: input.releaseId ?? null,
+  };
+}
