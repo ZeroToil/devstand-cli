@@ -34,6 +34,7 @@ export type BrowserState = {
   page: number;
   toast: string | null;
   detailOpen: boolean;
+  helpOpen: boolean;
 };
 
 export type HitAction =
@@ -48,6 +49,7 @@ export type HitAction =
   | { type: 'detail' }
   | { type: 'open' }
   | { type: 'copy' }
+  | { type: 'help' }
   | { type: 'back' };
 
 export type Hitbox = {
@@ -260,8 +262,21 @@ export function filterAndSortListings(
   return sorted;
 }
 
+export function compactVersionRange(raw: string): string {
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned || cleaned === '-') return '';
+  if (vis(cleaned) <= 20) return `MC ${cleaned}`;
+  const tokens = cleaned.match(/\d+(?:\.\d+)+/g);
+  if (tokens && tokens.length >= 2) {
+    const first = tokens[0]!;
+    const last = tokens[tokens.length - 1]!;
+    if (first !== last) return `MC ${first}–${last}`;
+  }
+  return `MC ${trunc(cleaned, 18)}`;
+}
+
 export function computePageSize(rows: number): number {
-  const available = Math.max(6, rows - 12);
+  const available = Math.max(6, rows - 13);
   return Math.max(2, Math.min(10, Math.floor((available + 1) / 3)));
 }
 
@@ -316,6 +331,36 @@ export function buildBrowserLayout(
     price: state.priceFilter,
     sort: state.sort,
   });
+
+  if (state.helpOpen) {
+    const rows: Array<[string, string]> = [
+      ['↑ / ↓  or  k / j', 'Move selection (scroll wheel works too)'],
+      ['← / →  or  [ / ]', 'Previous / next page (PgUp / PgDn)'],
+      ['g / G', 'Jump to first / last product'],
+      ['/', 'Live search by title, slug, author, or tag'],
+      ['t  or  Tab', 'Cycle product type tab (Shift+Tab back)'],
+      ['f', 'Cycle price filter (all / free / paid)'],
+      ['s', 'Cycle sort (newest, rating, price, name)'],
+      ['Enter', 'Open full product details'],
+      ['o', 'Open selected product on devstand.com'],
+      ['c', 'Copy product slug to clipboard'],
+      ['r', 'Refresh catalog from Devstand API'],
+      ['q  or  Esc', 'Close overlay / return to menu'],
+    ];
+    const keyW = Math.max(...rows.map(([k]) => vis(k)));
+    const lines = [
+      '',
+      `  ${s.bold('Marketplace shortcuts')}`,
+      s.hex(PALETTE.border)(ruleChar.repeat(width)),
+      '',
+      ...rows.map(([k, desc]) => `  ${s.hex(PALETTE.amber)(k)}${' '.repeat(keyW - vis(k) + 3)}${s.hex(PALETTE.muted)(desc)}`),
+      '',
+      s.hex(PALETTE.border)(ruleChar.repeat(width)),
+      `  ${s.hex(PALETTE.muted)('Press any key or click anywhere to close')}`,
+    ];
+    hitboxes.push({ row: 1, colStart: 1, colEnd: width, action: { type: 'help' } });
+    return { frame: lines.join('\n'), hitboxes };
+  }
 
   if (state.detailOpen) {
     const selected = filtered[Math.max(0, Math.min(filtered.length - 1, state.cursor))];
@@ -482,7 +527,7 @@ export function buildBrowserLayout(
     for (let i = usedRows; i < expectedRows; i += 1) lines.push('');
   }
 
-  // Fixed 3-row live inspector strip so keybar never jumps
+  // Fixed 4-row calm inspector strip (2 muted desc lines + blank + split meta/url row)
   lines.push(s.hex(PALETTE.border)(ruleChar.repeat(width)));
   const selected = filtered[clampedCursor];
   if (selected) {
@@ -491,35 +536,44 @@ export function buildBrowserLayout(
       lines.push(`  ${s.hex(PALETTE.muted)('No description provided.')}`);
       lines.push('');
     } else if (descLines.length === 1) {
-      lines.push(`  ${descLines[0]}`);
+      lines.push(`  ${s.hex(PALETTE.muted)(descLines[0]!)}`);
       lines.push('');
     } else {
-      lines.push(`  ${descLines[0]}`);
-      lines.push(`  ${descLines[1]}`);
+      lines.push(`  ${s.hex(PALETTE.muted)(descLines[0]!)}`);
+      lines.push(`  ${s.hex(PALETTE.muted)(descLines[1]!)}`);
     }
+    lines.push('');
     const factsRow = lines.length + 1;
     const facts: string[] = [];
-    if (selected.compatibility && selected.compatibility !== '-') facts.push(`MC ${trunc(selected.compatibility, 28)}`);
-    if (selected.tags.length > 0) facts.push(selected.tags.slice(0, 4).join(', '));
     if (selected.averageRating !== null && selected.reviewCount > 0) {
       facts.push(`${selected.averageRating.toFixed(1)}/5 (${selected.reviewCount})`);
     }
-    const urlText = `devstand.com${selected.href}`;
-    const factsPrefix = facts.length > 0 ? `${facts.join(`  ${sym.dot}  `)}  ${sym.dot}  ` : '';
-    const maxPrefix = Math.max(0, width - 4 - vis(urlText));
-    const shownPrefix = maxPrefix > 6 ? trunc(factsPrefix, maxPrefix) : '';
-    const fullUrl = marketplaceUrlForHref(selected.href);
-    const linkedUrl = isColor ? s.link(s.hex(PALETTE.amber)(urlText), fullUrl) : urlText;
-    lines.push(`  ${s.hex(PALETTE.muted)(shownPrefix)}${linkedUrl}`);
-    const urlColStart = 3 + vis(shownPrefix);
-    hitboxes.push({ row: factsRow, colStart: urlColStart, colEnd: urlColStart + vis(urlText) - 1, action: { type: 'open' } });
+    const ver = compactVersionRange(selected.compatibility ?? '');
+    if (ver) facts.push(ver);
+    if (selected.tags.length > 0) facts.push(selected.tags.slice(0, 2).join(', '));
+
+    const urlPlain = `devstand.com${selected.href}`;
+    const urlStyled = s.hex(PALETTE.amber)(urlPlain);
+    const maxFacts = Math.max(0, width - 4 - vis(urlPlain) - 4);
+    const factsPlain = maxFacts > 6 ? trunc(facts.join(`  ${sym.dot}  `), maxFacts) : '';
+    const leftMeta = `  ${s.hex(PALETTE.muted)(factsPlain)}`;
+    const metaLine = rowPair(leftMeta, urlStyled, width);
+    lines.push(metaLine);
+    const urlEnd = vis(metaLine);
+    hitboxes.push({
+      row: factsRow,
+      colStart: Math.max(1, urlEnd - vis(urlPlain) + 1),
+      colEnd: urlEnd,
+      action: { type: 'open' },
+    });
   } else {
+    lines.push('');
     lines.push('');
     lines.push('');
     lines.push('');
   }
 
-  // Clickable keybar / toast
+  // Minimal 5-item clickable keybar (press ? for full shortcuts)
   lines.push('');
   const keyRowNum = lines.length + 1;
   if (state.toast) {
@@ -527,21 +581,15 @@ export function buildBrowserLayout(
   } else {
     const keyItems: Array<{ key: string; label: string; action: HitAction | null }> = state.searchActive
       ? [
-          { key: 'type', label: 'filter', action: null },
           { key: 'Enter', label: 'apply', action: { type: 'search' } },
           { key: 'Esc', label: 'clear', action: { type: 'back' } },
         ]
       : [
-          { key: '↑↓', label: 'move', action: null },
-          { key: '←→', label: 'page', action: { type: 'pageNext' } },
           { key: '/', label: 'find', action: { type: 'search' } },
-          { key: 't', label: 'type', action: { type: 'typeCycle' } },
-          { key: 'f', label: 'price', action: { type: 'price' } },
-          { key: 's', label: 'sort', action: { type: 'sort' } },
-          { key: '↵', label: 'view', action: { type: 'detail' } },
-          { key: 'o', label: 'web', action: { type: 'open' } },
-          { key: 'c', label: 'copy', action: { type: 'copy' } },
+          { key: '↵', label: 'open', action: { type: 'detail' } },
+          { key: '←→', label: 'page', action: { type: 'pageNext' } },
           { key: 'q', label: 'back', action: { type: 'back' } },
+          { key: '?', label: 'help', action: { type: 'help' } },
         ];
     let col = 3;
     const renderedKeys: string[] = [];
@@ -553,9 +601,9 @@ export function buildBrowserLayout(
         hitboxes.push({ row: keyRowNum, colStart: col, colEnd: col + w - 1, action: item.action });
       }
       renderedKeys.push(styled);
-      col += w + 2;
+      col += w + 3;
     }
-    lines.push(`  ${renderedKeys.join('  ')}`);
+    lines.push(`  ${renderedKeys.join('   ')}`);
   }
 
   return { frame: lines.join('\n'), hitboxes };
@@ -613,6 +661,7 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
     page: 0,
     toast: null,
     detailOpen: false,
+    helpOpen: false,
   };
 
   let currentHitboxes: Hitbox[] = [];
@@ -777,6 +826,12 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
         return;
       }
 
+      if (state.helpOpen) {
+        state.helpOpen = false;
+        draw();
+        return;
+      }
+
       const action = findHitbox(currentHitboxes, mouse.col, mouse.row);
       if (!action) return;
 
@@ -832,6 +887,10 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
         case 'copy':
           copySelected();
           return;
+        case 'help':
+          state.helpOpen = !state.helpOpen;
+          draw();
+          return;
         case 'back':
           if (state.detailOpen) {
             state.detailOpen = false;
@@ -861,6 +920,12 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
         return;
       }
       if (token.startsWith('\x1b[<')) return; // ignore mouse release / motion
+
+      if (state.helpOpen) {
+        state.helpOpen = false;
+        draw();
+        return;
+      }
 
       if (state.detailOpen) {
         if (token === '\x1b' || token === 'q' || token === '\x7f' || token === '\b' || token === '\x1b[D') {
@@ -1004,6 +1069,11 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
       }
       if (token === 'r') {
         refresh();
+        return;
+      }
+      if (token === '?') {
+        state.helpOpen = true;
+        draw();
         return;
       }
       if (token === '\r' || token === '\n') {

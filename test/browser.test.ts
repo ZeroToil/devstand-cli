@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import type { CatalogueListing } from '../src/api';
 import {
   buildBrowserLayout,
+  compactVersionRange,
   computePageSize,
   extractTypes,
   filterAndSortListings,
@@ -126,10 +127,13 @@ describe('marketplace browser helpers', () => {
     expect(page99.startIndex).toBe(2);
   });
 
-  test('computes bounded page sizes from terminal height', () => {
+  test('computes bounded page sizes from terminal height and compacts version ranges', () => {
     expect(computePageSize(18)).toBe(2);
     expect(computePageSize(28)).toBe(5);
     expect(computePageSize(80)).toBe(10);
+    expect(compactVersionRange('1.21, 1.21.1 - 1.21.11, 26.1, 26.2')).toBe('MC 1.21–26.2');
+    expect(compactVersionRange('1.20.4 - 1.21')).toBe('MC 1.20.4 - 1.21');
+    expect(compactVersionRange('-')).toBe('');
   });
 
   test('wraps description lines without overflowing maxWidth', () => {
@@ -156,6 +160,7 @@ describe('marketplace browser helpers', () => {
       page: 0,
       toast: null,
       detailOpen: false,
+      helpOpen: false,
     };
 
     const frame = renderBrowserFrame(state, { width: 84, height: 24 }, { isTTY: true, env: { NO_COLOR: '1' } });
@@ -185,6 +190,16 @@ describe('marketplace browser helpers', () => {
     );
     expect(detail).toContain('https://www.devstand.com/alpha');
     expect(detail).toContain('Enter / o open');
+
+    const help = renderBrowserFrame(
+      { ...state, helpOpen: true },
+      { width: 84, height: 24 },
+      { isTTY: true, env: { NO_COLOR: '1' } },
+    );
+    expect(help).toContain('Marketplace shortcuts');
+    expect(help).toContain('Refresh catalog');
+    expect(frame).toContain('? help');
+    expect(frame).not.toContain('https://www.devstand.com/alpha');
   });
 
   test('parses SGR mouse clicks, scroll wheel, and mixed input tokens', () => {
@@ -219,6 +234,7 @@ describe('marketplace browser helpers', () => {
       page: 0,
       toast: null,
       detailOpen: false,
+      helpOpen: false,
     };
 
     const h0 = renderBrowserFrame({ ...base, cursor: 0 }, dims, opts).split('\n').length;
