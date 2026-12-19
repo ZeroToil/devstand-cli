@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Test
+        run: bun run test
+
+      - name: Build npm bundle
+        run: bun run build
+
+      - name: Build standalone binaries
+        run: |
+          bun run build:windows
+          bun run build:linux
+          bun run build:linux:arm64
+          bun run build:macos
+          bun run build:macos:x64
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum \
+            devstand-windows-x64.exe \
+            devstand-linux-x64 \
+            devstand-linux-arm64 \
+            devstand-darwin-arm64 \
+            devstand-darwin-x64 \
+            > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/devstand-windows-x64.exe
+            dist/devstand-linux-x64
+            dist/devstand-linux-arm64
+            dist/devstand-darwin-arm64
+            dist/devstand-darwin-x64
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "NPM_TOKEN is not set. Skipping npm publish."
+            echo "Add the NPM_TOKEN repository secret to publish devstand-cli on release."
+            exit 0
+          fi
+          npm publish --access public
