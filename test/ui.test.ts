@@ -126,9 +126,9 @@ describe('UI formatting helpers', () => {
 describe('visual components', () => {
   test('strips ANSI escapes when color is disabled', () => {
     const plainEnv = { NO_COLOR: '1' };
-    const banner = renderBanner('0.1.2', { isTTY: true, env: plainEnv });
+    const banner = renderBanner('0.2.0', { isTTY: true, env: plainEnv });
     expect(banner).toBe(ansis.strip(banner));
-    expect(banner).toContain('v0.1.2');
+    expect(banner).toContain('v0.2.0');
 
     const card = renderCard('Hello', { title: 'Note', isTTY: true, env: plainEnv });
     expect(card).toBe(ansis.strip(card));
@@ -138,18 +138,18 @@ describe('visual components', () => {
     expect(table).toBe(ansis.strip(table));
     expect(table).toContain('Alpha');
 
-    const help = renderHelpScreen('0.1.2', { isTTY: false, env: {} });
+    const help = renderHelpScreen('0.2.0', { isTTY: false, env: {} });
     expect(help).toBe(ansis.strip(help));
     expect(help).toContain('shell');
   });
 
   test('emits ANSI styling when TTY color output is enabled', () => {
     const colorEnv = { FORCE_COLOR: '3' };
-    const banner = renderBanner('0.1.2', { isTTY: true, env: colorEnv });
+    const banner = renderBanner('0.2.0', { isTTY: true, env: colorEnv });
     expect(banner).not.toBe(ansis.strip(banner));
-    expect(ansis.strip(banner)).toContain('v0.1.2');
+    expect(ansis.strip(banner)).toContain('v0.2.0');
 
-    const help = renderHelpScreen('0.1.2', { isTTY: true, env: colorEnv });
+    const help = renderHelpScreen('0.2.0', { isTTY: true, env: colorEnv });
     expect(help).not.toBe(ansis.strip(help));
     expect(ansis.strip(help)).toContain('Download Options');
     expect(ansis.strip(help)).toContain('shell');

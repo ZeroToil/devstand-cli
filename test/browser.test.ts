@@ -131,7 +131,7 @@ describe('marketplace browser helpers', () => {
     expect(computePageSize(18)).toBe(2);
     expect(computePageSize(28)).toBe(5);
     expect(computePageSize(80)).toBe(10);
-    expect(compactVersionRange('1.21, 1.21.1 - 1.21.11, 26.1, 26.2')).toBe('MC 1.21–26.2');
+    expect(compactVersionRange('1.21, 1.21.1 - 1.21.11, 26.1, 26.2')).toBe('MC 1.21-26.2');
     expect(compactVersionRange('1.20.4 - 1.21')).toBe('MC 1.20.4 - 1.21');
     expect(compactVersionRange('-')).toBe('');
   });

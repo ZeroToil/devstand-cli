@@ -213,7 +213,7 @@ export function symbols(env: NodeJS.ProcessEnv = process.env) {
     info: unicode ? '◆' : '*',
     pointer: unicode ? '▸' : '>',
     dot: unicode ? '·' : '|',
-    dash: unicode ? '—' : '-',
+    dash: '-',
     circleFilled: unicode ? '●' : '*',
     circleHalf: unicode ? '◐' : 'o',
     circleRing: unicode ? '◌' : 'o',

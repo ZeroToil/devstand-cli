@@ -75,7 +75,7 @@ const SORT_LABELS: Record<SortMode, string> = {
   rating: 'top rated',
   'price-asc': 'price ↑',
   'price-desc': 'price ↓',
-  name: 'name A–Z',
+  name: 'name A-Z',
 };
 
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
@@ -272,7 +272,7 @@ export function compactVersionRange(raw: string): string {
   if (tokens && tokens.length >= 2) {
     const first = tokens[0]!;
     const last = tokens[tokens.length - 1]!;
-    if (first !== last) return `MC ${first}–${last}`;
+    if (first !== last) return `MC ${first}-${last}`;
   }
   return `MC ${trunc(cleaned, 18)}`;
 }
@@ -786,7 +786,7 @@ export async function runMarketplaceBrowser(
       const selected = getFiltered()[state.cursor];
       if (!selected) return;
       if (!selected.isFree) {
-        flash(`Paid product (${selected.price || 'paid'}) — press o to view`);
+        flash(`Paid product (${selected.price || 'paid'}) - press o to view`);
         draw();
         return;
       }
