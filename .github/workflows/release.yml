@@ -19,10 +19,11 @@ jobs:
         with:
           bun-version: 1.4.4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
-          node-version: '22'
+          node-version: '24'
           registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -68,12 +69,6 @@ jobs:
           generate_release_notes: true
 
       - name: Publish to npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          if [ -z "${NODE_AUTH_TOKEN}" ]; then
-            echo "NPM_TOKEN is not set. Skipping npm publish."
-            echo "Add the NPM_TOKEN repository secret to publish devstand-cli on release."
-            exit 0
-          fi
+          npm --version
           npm publish --access public
