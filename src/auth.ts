@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 
 export const DEFAULT_API_URL = 'https://api.devstand.com/v1';
 export const DEFAULT_AUTH_URL = 'https://www.devstand.com/oauth/authorize';
+export const DEFAULT_CLIENT_ID = 'ds_cli_8k4mN2pQ9vX3rL7w';
 export const BUYER_SCOPES = 'profile.read library.read library.download';
 
 const LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
@@ -77,12 +78,7 @@ export function resolveConfig(
   overrides: { apiUrl?: string; authUrl?: string; clientId?: string },
   stored?: StoredAuth | null,
 ): CliConfig {
-  const clientId = overrides.clientId ?? stored?.clientId ?? '';
-  if (!clientId) {
-    throw new CliError(
-      'No OAuth client ID is configured. Pass --client-id or set DEVSTAND_CLIENT_ID. Register the CLI as a public Devstand app first.',
-    );
-  }
+  const clientId = overrides.clientId ?? stored?.clientId ?? DEFAULT_CLIENT_ID;
   return {
     apiUrl: normalizeUrl(overrides.apiUrl ?? stored?.apiUrl ?? DEFAULT_API_URL, 'API URL'),
     authUrl: normalizeUrl(overrides.authUrl ?? stored?.authUrl ?? DEFAULT_AUTH_URL, 'authorize URL'),
@@ -140,9 +136,9 @@ export async function loadStoredAuth(): Promise<StoredAuth | null> {
 
 async function saveStoredAuth(auth: StoredAuth): Promise<void> {
   const dir = configDir();
-  await mkdir(dir, { recursive: true });
+  await mkdir(dir, { recursive: true, mode: 0o700 });
   const file = authFilePath();
-  const temporary = `${file}.tmp`;
+  const temporary = `${file}.tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
   await writeFile(temporary, `${JSON.stringify(auth, null, 2)}\n`, { mode: 0o600 });
   await rename(temporary, file);
   await chmod(file, 0o600).catch(() => undefined);

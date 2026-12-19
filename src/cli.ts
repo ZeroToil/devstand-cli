@@ -5,6 +5,7 @@ import { resolve as resolvePath } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import {
   CliError,
+  DEFAULT_CLIENT_ID,
   authFilePath,
   endpointOverrides,
   loadStoredAuth,
@@ -22,8 +23,9 @@ import {
   type LibraryItem,
   type Release,
 } from './api';
+import packageJson from '../package.json';
 
-const VERSION = '0.1.0';
+const VERSION = packageJson.version;
 
 type ParsedArgs = {
   command: string | null;
@@ -292,7 +294,7 @@ Download options:
   --force, -f             Overwrite an existing file
 
 Login options:
-  --client-id <id>        Public OAuth client ID (or DEVSTAND_CLIENT_ID)
+  --client-id <id>        Public OAuth client ID override (or DEVSTAND_CLIENT_ID)
   --api-url <url>         API base URL for login (default: https://api.devstand.com/v1)
   --auth-url <url>        Authorize URL for login (default: https://www.devstand.com/oauth/authorize)
   --no-open               Print the sign-in URL instead of opening a browser
@@ -431,12 +433,12 @@ async function commandConfig(parsed: ParsedArgs): Promise<void> {
     : {
         apiUrl: overrides.apiUrl ?? 'https://api.devstand.com/v1',
         authUrl: overrides.authUrl ?? 'https://www.devstand.com/oauth/authorize',
-        clientId: overrides.clientId ?? '',
+        clientId: overrides.clientId ?? DEFAULT_CLIENT_ID,
       };
   const output = {
     apiUrl: config.apiUrl,
     authUrl: config.authUrl,
-    clientId: config.clientId || null,
+    clientId: config.clientId,
     credentialsPath: authFilePath(),
     signedIn: Boolean(stored),
     accessTokenExpiresAt: stored ? new Date(stored.accessTokenExpiresAt).toISOString() : null,
@@ -452,7 +454,7 @@ async function commandConfig(parsed: ParsedArgs): Promise<void> {
       [
         ['apiUrl', output.apiUrl],
         ['authUrl', output.authUrl],
-        ['clientId', output.clientId ?? '(not configured)'],
+        ['clientId', output.clientId],
         ['credentialsPath', output.credentialsPath],
         ['signedIn', output.signedIn ? 'yes' : 'no'],
         ['accessTokenExpiresAt', output.accessTokenExpiresAt ?? '-'],
