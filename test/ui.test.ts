@@ -339,10 +339,12 @@ describe('marketplace browse and search views', () => {
     expect(catalogue).toContain('Mod');
     expect(catalogue).toContain('1 of 12');
     expect(catalogue).toContain('EasyPlaceFix');
-    expect(catalogue).toContain('Free');
+    expect(catalogue).not.toContain('Free');
     expect(catalogue).not.toContain('│');
 
     const detail = renderCatalogueDetail(sampleListing, opts);
+    expect(detail).toContain('Price');
+    expect(detail).toContain('Free');
     expect(detail).toContain('https://www.devstand.com/easyplacefix');
     expect(detail).toContain('4.8 / 5');
     expect(detail).toContain('fabric, utility');

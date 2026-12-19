@@ -661,12 +661,11 @@ export function renderCatalogueView(
       : `${s.hex(PALETTE.amber)(String(listings.length))} ${s.hex(PALETTE.muted)(listings.length === 1 ? 'product' : 'products')}`;
 
   const blocks = listings.map((listing) => {
-    const pricePlain = listing.price || (listing.isFree ? 'Free' : '-');
-    const priceStyled = listing.isFree
-      ? s.hex(PALETTE.success).bold(pricePlain)
-      : s.hex(PALETTE.flame).bold(pricePlain);
-    const maxTitleWidth = Math.max(16, width - visibleWidth(pricePlain) - 2);
-    const titleLine = layoutColumns(s.bold(truncatePlain(listing.title, maxTitleWidth)), priceStyled, width);
+    const paidPrice = !listing.isFree && listing.price ? listing.price : null;
+    const priceSuffixPlain = paidPrice ? `  ${paidPrice}` : '';
+    const maxTitleWidth = Math.max(16, width - visibleWidth(priceSuffixPlain));
+    const priceStyled = paidPrice ? `  ${s.hex(PALETTE.flame).bold(paidPrice)}` : '';
+    const titleLine = `${s.bold(truncatePlain(listing.title, maxTitleWidth))}${priceStyled}`;
 
     const slug = slugFromHref(listing.href);
     const metaParts: string[] = [slug];
@@ -693,18 +692,16 @@ export function renderCatalogueDetail(listing: CatalogueListing, options: ColorO
   const sym = symbols(options.env);
   const width = resolveViewWidth(options);
   const url = marketplaceUrlForHref(listing.href);
-  const priceStyled = listing.isFree
-    ? s.hex(PALETTE.success).bold(listing.price || 'Free')
-    : s.hex(PALETTE.flame).bold(listing.price);
 
   const lines = [
-    layoutColumns(s.bold(truncatePlain(listing.title, Math.max(16, width - visibleWidth(listing.price || 'Free') - 2))), priceStyled, width),
+    `${s.bold(truncatePlain(listing.title, width))}${listing.isFree || !listing.price ? '' : `  ${s.hex(PALETTE.flame).bold(listing.price)}`}`,
     renderRule(width, options),
   ];
 
   const rows: Array<[string, string]> = [
     ['Slug', s.hex(PALETTE.amber)(slugFromHref(listing.href))],
     ['Type', listing.productType?.name ?? '-'],
+    ['Price', listing.isFree ? s.hex(PALETTE.success)(listing.price || 'Free') : s.hex(PALETTE.flame)(listing.price)],
     ['Author', listing.authorVerified ? `${listing.author} ${s.hex(PALETTE.success)(sym.success)}` : listing.author],
     ['Status', listing.release || '-'],
   ];

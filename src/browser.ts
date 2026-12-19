@@ -1,5 +1,4 @@
 import { spawnSync } from 'node:child_process';
-import { emitKeypressEvents, type Key } from 'node:readline';
 import stringWidth from 'string-width';
 import {
   getCatalogue,
@@ -35,6 +34,33 @@ export type BrowserState = {
   page: number;
   toast: string | null;
   detailOpen: boolean;
+};
+
+export type HitAction =
+  | { type: 'tab'; slug: string | null }
+  | { type: 'price' }
+  | { type: 'sort' }
+  | { type: 'pageNext' }
+  | { type: 'pagePrev' }
+  | { type: 'item'; index: number }
+  | { type: 'search' }
+  | { type: 'typeCycle' }
+  | { type: 'detail' }
+  | { type: 'open' }
+  | { type: 'copy' }
+  | { type: 'back' };
+
+export type Hitbox = {
+  row: number; // 1-based terminal row
+  colStart: number; // 1-based inclusive
+  colEnd: number; // 1-based inclusive
+  action: HitAction;
+};
+
+export type MouseEvent = {
+  kind: 'click' | 'rightClick' | 'wheelUp' | 'wheelDown';
+  col: number;
+  row: number;
 };
 
 const SORT_ORDER: SortMode[] = ['newest', 'rating', 'price-asc', 'price-desc', 'name'];
@@ -73,6 +99,59 @@ function rowPair(left: string, right: string, width: number): string {
   const gap = width - vis(left) - vis(right);
   if (gap >= 2) return `${left}${' '.repeat(gap)}${right}`;
   return `${left}  ${right}`;
+}
+
+export function parseSgrMouse(text: string): MouseEvent | null {
+  const match = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(text);
+  if (!match) return null;
+  const code = Number(match[1]);
+  const col = Number(match[2]);
+  const row = Number(match[3]);
+  const pressed = match[4] === 'M';
+  if (!pressed) return null;
+  if (code === 64) return { kind: 'wheelUp', col, row };
+  if (code === 65) return { kind: 'wheelDown', col, row };
+  if ((code & 0x03) === 0 && (code & 0x20) === 0) return { kind: 'click', col, row };
+  if ((code & 0x03) === 2 && (code & 0x20) === 0) return { kind: 'rightClick', col, row };
+  return null;
+}
+
+export function splitInputTokens(chunk: string): string[] {
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < chunk.length) {
+    if (chunk[i] === '\x1b') {
+      const rest = chunk.slice(i);
+      const sgr = /^\x1b\[<\d+;\d+;\d+[Mm]/.exec(rest);
+      if (sgr) {
+        tokens.push(sgr[0]);
+        i += sgr[0].length;
+        continue;
+      }
+      const csi = /^\x1b\[[0-9;?]*[A-Za-z~]/.exec(rest);
+      if (csi) {
+        tokens.push(csi[0]);
+        i += csi[0].length;
+        continue;
+      }
+      tokens.push('\x1b');
+      i += 1;
+      continue;
+    }
+    tokens.push(chunk[i]!);
+    i += 1;
+  }
+  return tokens;
+}
+
+export function findHitbox(hitboxes: Hitbox[], col: number, row: number): HitAction | null {
+  for (let i = hitboxes.length - 1; i >= 0; i -= 1) {
+    const box = hitboxes[i]!;
+    if (row === box.row && col >= box.colStart && col <= box.colEnd) {
+      return box.action;
+    }
+  }
+  return null;
 }
 
 export function wrapPlain(text: string, maxWidth: number, maxLines = 2): string[] {
@@ -182,8 +261,6 @@ export function filterAndSortListings(
 }
 
 export function computePageSize(rows: number): number {
-  // Reserve: 1 header + 1 rule + 1 tabs + 1 spacer + 1 rule + 3 inspector + 1 blank + 1 keybar = ~11 rows
-  // Each item renders 2 lines + 1 blank line (3 rows), except last item uses 2 rows.
   const available = Math.max(6, rows - 12);
   return Math.max(2, Math.min(10, Math.floor((available + 1) / 3)));
 }
@@ -205,7 +282,7 @@ export function paginateListings<T>(
   };
 }
 
-function renderPaginationDots(page: number, totalPages: number, options: ColorOptions): string {
+function renderPaginationIndicator(page: number, totalPages: number, options: ColorOptions): string {
   const s = createStyler(options);
   const sym = symbols(options.env);
   if (totalPages <= 1) return s.hex(PALETTE.muted)('Page 1/1');
@@ -218,18 +295,20 @@ function renderPaginationDots(page: number, totalPages: number, options: ColorOp
   return `${s.hex(PALETTE.amber)(`Page ${page + 1}`)}${s.hex(PALETTE.muted)(`/${totalPages}`)}`;
 }
 
-export function renderBrowserFrame(
+export function buildBrowserLayout(
   state: BrowserState,
   dims: { width?: number; height?: number } = {},
   options: ColorOptions = {},
-): string {
+): { frame: string; hitboxes: Hitbox[] } {
   const s = createStyler(options);
   const sym = symbols(options.env);
   const isColor = supportsColor({ isTTY: options.isTTY ?? process.stdout.isTTY === true }, options.env);
   const ruleChar = supportsUnicode(options.env) ? '─' : '-';
-  const width = Math.max(54, Math.min(dims.width ?? process.stdout.columns ?? 80, 108));
+  const rawCols = dims.width ?? process.stdout.columns ?? 80;
+  const width = Math.max(54, Math.min(rawCols - 1, 108));
   const height = dims.height ?? process.stdout.rows ?? 26;
   const pageSize = computePageSize(height);
+  const hitboxes: Hitbox[] = [];
 
   const filtered = filterAndSortListings(state.allListings, {
     query: state.query,
@@ -241,16 +320,28 @@ export function renderBrowserFrame(
   if (state.detailOpen) {
     const selected = filtered[Math.max(0, Math.min(filtered.length - 1, state.cursor))];
     if (selected) {
-      const keyHints = state.toast
-        ? s.hex(PALETTE.success)(state.toast)
-        : s.hex(PALETTE.muted)('Enter / o open on devstand.com   c copy slug   q / Esc / ← back');
-      return [
-        '',
-        renderCatalogueDetail(selected, { ...options, width }),
-        '',
-        s.hex(PALETTE.border)(ruleChar.repeat(width)),
-        `  ${keyHints}`,
-      ].join('\n');
+      const detailBlock = renderCatalogueDetail(selected, { ...options, width });
+      const lines = ['', ...detailBlock.split('\n'), '', s.hex(PALETTE.border)(ruleChar.repeat(width))];
+      const keyRow = lines.length + 1;
+      if (state.toast) {
+        lines.push(`  ${s.hex(PALETTE.success)(state.toast)}`);
+      } else {
+        const items: Array<{ key: string; label: string; action: HitAction }> = [
+          { key: 'Enter / o', label: 'open on devstand.com', action: { type: 'open' } },
+          { key: 'c', label: 'copy slug', action: { type: 'copy' } },
+          { key: 'q / Esc', label: 'back', action: { type: 'back' } },
+        ];
+        let col = 3; // 1-based after "  "
+        const rendered = items.map((entry) => {
+          const text = `${s.hex(PALETTE.amber)(entry.key)} ${s.hex(PALETTE.muted)(entry.label)}`;
+          const w = vis(text);
+          hitboxes.push({ row: keyRow, colStart: col, colEnd: col + w - 1, action: entry.action });
+          col += w + 3;
+          return text;
+        });
+        lines.push(`  ${rendered.join('   ')}`);
+      }
+      return { frame: lines.join('\n'), hitboxes };
     }
   }
 
@@ -258,74 +349,94 @@ export function renderBrowserFrame(
   const clampedCursor = filtered.length === 0 ? 0 : Math.max(0, Math.min(filtered.length - 1, state.cursor));
   const types = extractTypes(state.allListings);
 
-  // Header
+  // Row 1: Header + clickable pagination
   const brand = isColor
     ? s.bgHex(PALETTE.flame).hex(PALETTE.coal).bold(' DEVSTAND ')
     : 'DEVSTAND';
   const headerLeft = `${brand}  ${s.bold('Marketplace')}`;
   const countText = `${s.hex(PALETTE.amber)(String(filtered.length))} ${s.hex(PALETTE.muted)(filtered.length === 1 ? 'product' : 'products')}`;
-  const pageText = renderPaginationDots(pageSlice.page, pageSlice.totalPages, options);
+  const pageText = renderPaginationIndicator(pageSlice.page, pageSlice.totalPages, options);
   const headerRight = `${countText}  ${s.hex(PALETTE.border)(sym.dot)}  ${pageText}`;
+  const headerLine = rowPair(headerLeft, headerRight, width);
+  const headerLineWidth = vis(headerLine);
+  const pageWidth = vis(pageText);
+  if (pageSlice.totalPages > 1) {
+    hitboxes.push({
+      row: 1,
+      colStart: Math.max(1, headerLineWidth - pageWidth + 1),
+      colEnd: headerLineWidth,
+      action: { type: 'pageNext' },
+    });
+  }
 
-  // Filter tabs + right chips (search or price/sort)
+  // Row 3: Clickable type tabs + clickable price/sort chips
   let filterBar: string;
   if (state.searchActive) {
     const cursorGlyph = isColor ? s.hex(PALETTE.flame)('▏') : '_';
     filterBar =
       `  ${s.hex(PALETTE.amber).bold('/')} ${state.query}${cursorGlyph}` +
       `  ${s.hex(PALETTE.muted)(filtered.length === 0 ? 'no matches' : `${filtered.length} found`)}` +
-      `  ${s.hex(PALETTE.border)('·')}  ${s.hex(PALETTE.muted)('Enter keep · Esc clear')}`;
+      `  ${s.hex(PALETTE.border)(sym.dot)}  ${s.hex(PALETTE.muted)('Enter keep · Esc clear')}`;
   } else {
     const tabEntries: Array<{ slug: string | null; label: string }> = [
       { slug: null, label: 'All' },
       ...types.map(([slug, name]) => ({ slug, label: name })),
     ];
-    let tabsPlainWidth = 0;
+    const priceLabel =
+      state.priceFilter === 'all' ? 'all' : state.priceFilter === 'free' ? 'free' : 'paid';
+    const priceStyled =
+      state.priceFilter === 'free'
+        ? s.hex(PALETTE.success)(priceLabel)
+        : state.priceFilter === 'paid'
+          ? s.hex(PALETTE.flame)(priceLabel)
+          : s.hex(PALETTE.muted)(priceLabel);
+    const sortStyled = s.hex(PALETTE.muted)(SORT_LABELS[state.sort]);
+    const rightChips = `${priceStyled} ${s.hex(PALETTE.border)(sym.dot)} ${sortStyled}`;
+    const rightBudget = vis(rightChips) + 4;
+
+    let col = 3; // 1-based after leading "  "
     const renderedTabs: string[] = [];
     for (const tab of tabEntries) {
       const active = tab.slug === state.typeFilter;
-      const plainLabel = active ? `[${tab.label}]` : tab.label;
-      if (tabsPlainWidth + vis(plainLabel) + 2 > width - 28 && renderedTabs.length > 0 && !active) {
+      const styled = active
+        ? isColor
+          ? s.bgHex(PALETTE.amber).hex(PALETTE.coal).bold(` ${tab.label} `)
+          : `[${tab.label}]`
+        : s.hex(PALETTE.muted)(tab.label);
+      const w = vis(styled);
+      if (col - 1 + w > width - rightBudget && renderedTabs.length > 0 && !active) {
         if (!renderedTabs[renderedTabs.length - 1]?.includes('…')) {
           renderedTabs.push(s.hex(PALETTE.muted)('…'));
         }
         continue;
       }
-      tabsPlainWidth += vis(plainLabel) + 2;
-      renderedTabs.push(
-        active
-          ? isColor
-            ? s.bgHex(PALETTE.amber).hex(PALETTE.coal).bold(` ${tab.label} `)
-            : `[${tab.label}]`
-          : s.hex(PALETTE.muted)(tab.label),
-      );
+      hitboxes.push({ row: 3, colStart: col, colEnd: col + w - 1, action: { type: 'tab', slug: tab.slug } });
+      renderedTabs.push(styled);
+      col += w + 2;
     }
-    const rightChips = [
-      state.query ? s.hex(PALETTE.amber)(`/${trunc(state.query, 12)}`) : '',
-      state.priceFilter === 'all'
-        ? ''
-        : state.priceFilter === 'free'
-          ? s.hex(PALETTE.success)('free')
-          : s.hex(PALETTE.flame)('paid'),
-      s.hex(PALETTE.muted)(SORT_LABELS[state.sort]),
-    ]
-      .filter(Boolean)
-      .join(` ${s.hex(PALETTE.border)(sym.dot)} `);
 
     filterBar = rowPair(`  ${renderedTabs.join('  ')}`, rightChips, width);
+    const totalBarW = vis(filterBar);
+    const sortW = vis(sortStyled);
+    const priceW = vis(priceStyled);
+    const sortStart = totalBarW - sortW + 1;
+    const priceEnd = sortStart - 4;
+    const priceStart = priceEnd - priceW + 1;
+    hitboxes.push({ row: 3, colStart: priceStart, colEnd: priceEnd, action: { type: 'price' } });
+    hitboxes.push({ row: 3, colStart: sortStart, colEnd: totalBarW, action: { type: 'sort' } });
   }
 
   const lines: string[] = [
-    rowPair(headerLeft, headerRight, width),
+    headerLine,
     s.hex(PALETTE.border)(ruleChar.repeat(width)),
     filterBar,
     '',
   ];
 
-  // Item list
+  // Item list (inline price directly after title ONLY when paid — no right-aligned "Free"!)
   if (filtered.length === 0) {
     lines.push(`  ${s.hex(PALETTE.muted)('No products match the current filters.')}`);
-    lines.push(`  ${s.hex(PALETTE.muted)('Press Esc or f/t to reset filters.')}`);
+    lines.push(`  ${s.hex(PALETTE.muted)('Press Esc or click All / price to reset.')}`);
     const expectedRows = pageSize * 3 - 1;
     for (let i = 2; i < expectedRows; i += 1) lines.push('');
   } else {
@@ -334,20 +445,20 @@ export function renderBrowserFrame(
       const globalIndex = pageSlice.startIndex + i;
       const isSelected = globalIndex === clampedCursor;
       const pointer = isSelected ? s.hex(PALETTE.flame).bold(sym.pointer) : ' ';
-      const pricePlain = listing.price || (listing.isFree ? 'Free' : '-');
-      const priceStyled = listing.isFree
-        ? s.hex(PALETTE.success).bold(pricePlain)
-        : s.hex(PALETTE.flame).bold(pricePlain);
 
-      const maxTitleW = Math.max(16, width - 4 - vis(pricePlain) - 2);
+      const paidPrice = !listing.isFree && listing.price ? listing.price : null;
+      const priceSuffixPlain = paidPrice ? `  ${paidPrice}` : '';
+      const maxTitleW = Math.max(16, width - 3 - vis(priceSuffixPlain));
       const titlePlain = trunc(listing.title, maxTitleW);
       const titleStyled = isSelected
         ? isColor
           ? s.hex(PALETTE.paper).bold(titlePlain)
           : s.bold(titlePlain)
         : s.bold(titlePlain);
+      const priceStyled = paidPrice ? `  ${s.hex(PALETTE.flame).bold(paidPrice)}` : '';
 
-      lines.push(rowPair(`${pointer} ${titleStyled}`, priceStyled, width));
+      const titleRowNum = lines.length + 1;
+      lines.push(`${pointer} ${titleStyled}${priceStyled}`);
 
       const slug = slugFromHref(listing.href);
       const metaTail: string[] = [];
@@ -356,10 +467,13 @@ export function renderBrowserFrame(
         metaTail.push(listing.authorVerified ? `${listing.author} ${sym.success}` : listing.author);
       }
       if (listing.platforms && listing.platforms !== '-') metaTail.push(listing.platforms);
-      const maxMetaTail = Math.max(0, width - 4 - vis(slug) - 3);
+      const maxMetaTail = Math.max(0, width - 3 - vis(slug) - 3);
       const tailPlain = trunc(metaTail.join(` ${sym.dot} `), maxMetaTail);
       const slugStyled = isSelected ? s.hex(PALETTE.amber).bold(slug) : s.hex(PALETTE.amber)(slug);
       lines.push(`  ${slugStyled}${tailPlain ? s.hex(PALETTE.muted)(` ${sym.dot} ${tailPlain}`) : ''}`);
+
+      hitboxes.push({ row: titleRowNum, colStart: 1, colEnd: width, action: { type: 'item', index: globalIndex } });
+      hitboxes.push({ row: titleRowNum + 1, colStart: 1, colEnd: width, action: { type: 'item', index: globalIndex } });
 
       if (i < pageSlice.items.length - 1) lines.push('');
     }
@@ -368,7 +482,7 @@ export function renderBrowserFrame(
     for (let i = usedRows; i < expectedRows; i += 1) lines.push('');
   }
 
-  // Live inspector strip for highlighted product (always exactly 3 rows so keybar never jumps)
+  // Fixed 3-row live inspector strip so keybar never jumps
   lines.push(s.hex(PALETTE.border)(ruleChar.repeat(width)));
   const selected = filtered[clampedCursor];
   if (selected) {
@@ -383,68 +497,109 @@ export function renderBrowserFrame(
       lines.push(`  ${descLines[0]}`);
       lines.push(`  ${descLines[1]}`);
     }
+    const factsRow = lines.length + 1;
     const facts: string[] = [];
     if (selected.compatibility && selected.compatibility !== '-') facts.push(`MC ${trunc(selected.compatibility, 28)}`);
     if (selected.tags.length > 0) facts.push(selected.tags.slice(0, 4).join(', '));
     if (selected.averageRating !== null && selected.reviewCount > 0) {
       facts.push(`${selected.averageRating.toFixed(1)}/5 (${selected.reviewCount})`);
     }
-    facts.push(`devstand.com${selected.href}`);
-    lines.push(`  ${s.hex(PALETTE.muted)(trunc(facts.join(`  ${sym.dot}  `), width - 4))}`);
+    const urlText = `devstand.com${selected.href}`;
+    const factsPrefix = facts.length > 0 ? `${facts.join(`  ${sym.dot}  `)}  ${sym.dot}  ` : '';
+    const maxPrefix = Math.max(0, width - 4 - vis(urlText));
+    const shownPrefix = maxPrefix > 6 ? trunc(factsPrefix, maxPrefix) : '';
+    const fullUrl = marketplaceUrlForHref(selected.href);
+    const linkedUrl = isColor ? s.link(s.hex(PALETTE.amber)(urlText), fullUrl) : urlText;
+    lines.push(`  ${s.hex(PALETTE.muted)(shownPrefix)}${linkedUrl}`);
+    const urlColStart = 3 + vis(shownPrefix);
+    hitboxes.push({ row: factsRow, colStart: urlColStart, colEnd: urlColStart + vis(urlText) - 1, action: { type: 'open' } });
   } else {
     lines.push('');
     lines.push('');
     lines.push('');
   }
 
-  // Keybar / inline toast
+  // Clickable keybar / toast
   lines.push('');
+  const keyRowNum = lines.length + 1;
   if (state.toast) {
     lines.push(`  ${s.hex(PALETTE.success)(`${sym.success} ${state.toast}`)}`);
   } else {
-    const k = (key: string, label: string) => `${s.hex(PALETTE.amber)(key)} ${s.hex(PALETTE.muted)(label)}`;
-    const hints = state.searchActive
-      ? [k('type', 'filter'), k('↑↓', 'select'), k('Enter', 'apply'), k('Esc', 'clear')]
+    const keyItems: Array<{ key: string; label: string; action: HitAction | null }> = state.searchActive
+      ? [
+          { key: 'type', label: 'filter', action: null },
+          { key: 'Enter', label: 'apply', action: { type: 'search' } },
+          { key: 'Esc', label: 'clear', action: { type: 'back' } },
+        ]
       : [
-          k('↑↓', 'move'),
-          k('←→', 'page'),
-          k('/', 'find'),
-          k('t', 'type'),
-          k('f', 'price'),
-          k('s', 'sort'),
-          k('↵', 'view'),
-          k('o', 'web'),
-          k('c', 'copy'),
-          k('q', 'back'),
+          { key: '↑↓', label: 'move', action: null },
+          { key: '←→', label: 'page', action: { type: 'pageNext' } },
+          { key: '/', label: 'find', action: { type: 'search' } },
+          { key: 't', label: 'type', action: { type: 'typeCycle' } },
+          { key: 'f', label: 'price', action: { type: 'price' } },
+          { key: 's', label: 'sort', action: { type: 'sort' } },
+          { key: '↵', label: 'view', action: { type: 'detail' } },
+          { key: 'o', label: 'web', action: { type: 'open' } },
+          { key: 'c', label: 'copy', action: { type: 'copy' } },
+          { key: 'q', label: 'back', action: { type: 'back' } },
         ];
-    lines.push(`  ${trunc(hints.join('  '), width - 2)}`);
+    let col = 3;
+    const renderedKeys: string[] = [];
+    for (const item of keyItems) {
+      const styled = `${s.hex(PALETTE.amber)(item.key)} ${s.hex(PALETTE.muted)(item.label)}`;
+      const w = vis(styled);
+      if (col - 1 + w > width - 1) break;
+      if (item.action) {
+        hitboxes.push({ row: keyRowNum, colStart: col, colEnd: col + w - 1, action: item.action });
+      }
+      renderedKeys.push(styled);
+      col += w + 2;
+    }
+    lines.push(`  ${renderedKeys.join('  ')}`);
   }
 
-  return lines.join('\n');
+  return { frame: lines.join('\n'), hitboxes };
+}
+
+export function renderBrowserFrame(
+  state: BrowserState,
+  dims: { width?: number; height?: number } = {},
+  options: ColorOptions = {},
+): string {
+  return buildBrowserLayout(state, dims, options).frame;
 }
 
 function copyToClipboard(text: string): boolean {
   try {
     if (process.platform === 'darwin') {
-      const res = spawnSync('pbcopy', { input: text });
-      return res.status === 0;
+      return spawnSync('pbcopy', { input: text }).status === 0;
     }
     if (process.platform === 'win32') {
-      const res = spawnSync('clip', { input: text });
-      return res.status === 0;
+      return spawnSync('clip', { input: text }).status === 0;
     }
-    const wl = spawnSync('wl-copy', { input: text });
-    if (wl.status === 0) return true;
-    const xclip = spawnSync('xclip', ['-selection', 'clipboard'], { input: text });
-    return xclip.status === 0;
+    if (spawnSync('wl-copy', { input: text }).status === 0) return true;
+    return spawnSync('xclip', ['-selection', 'clipboard'], { input: text }).status === 0;
   } catch {
     return false;
+  }
+}
+
+function enableMouse(): void {
+  if (process.stdout.isTTY) {
+    process.stdout.write('\x1b[?1000h\x1b[?1006h');
+  }
+}
+
+function disableMouse(): void {
+  if (process.stdout.isTTY) {
+    process.stdout.write('\x1b[?1006l\x1b[?1000l\x1b[?25h');
   }
 }
 
 export async function runMarketplaceBrowser(initialListings: CatalogueListing[]): Promise<void> {
   const alreadyAlt = isAltScreenActive();
   if (!alreadyAlt) enterAltScreen();
+  enableMouse();
 
   const types = extractTypes(initialListings);
   const state: BrowserState = {
@@ -460,6 +615,7 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
     detailOpen: false,
   };
 
+  let currentHitboxes: Hitbox[] = [];
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   const flash = (message: string) => {
     state.toast = message;
@@ -470,13 +626,16 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
     }, 1800);
   };
 
-  const syncPage = () => {
-    const filtered = filterAndSortListings(state.allListings, {
+  const getFiltered = () =>
+    filterAndSortListings(state.allListings, {
       query: state.query,
       type: state.typeFilter,
       price: state.priceFilter,
       sort: state.sort,
     });
+
+  const syncPage = () => {
+    const filtered = getFiltered();
     const pageSize = computePageSize(process.stdout.rows ?? 26);
     if (filtered.length === 0) {
       state.cursor = 0;
@@ -488,8 +647,9 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
   };
 
   const draw = () => {
-    const frame = renderBrowserFrame(state);
-    const cleared = frame
+    const layout = buildBrowserLayout(state);
+    currentHitboxes = layout.hitboxes;
+    const cleared = layout.frame
       .split('\n')
       .map((line) => `${line}\x1b[K`)
       .join('\n');
@@ -497,11 +657,14 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
   };
 
   process.stdout.write('\x1b[2J\x1b[H');
-
-  emitKeypressEvents(process.stdin);
   const prevRaw = process.stdin.isRaw ?? false;
   if (process.stdin.isTTY) process.stdin.setRawMode(true);
   process.stdin.resume();
+
+  const onProcessExit = () => {
+    disableMouse();
+  };
+  process.once('exit', onProcessExit);
 
   await new Promise<void>((resolve) => {
     let done = false;
@@ -509,10 +672,11 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
       if (done) return;
       done = true;
       if (toastTimer) clearTimeout(toastTimer);
-      process.stdin.off('keypress', onKeypress);
+      process.off('exit', onProcessExit);
+      process.stdin.off('data', onData);
       process.stdout.off('resize', onResize);
       if (process.stdin.isTTY) process.stdin.setRawMode(prevRaw);
-      process.stdout.write('\x1b[?25h');
+      disableMouse();
       if (!alreadyAlt) exitAltScreen();
       resolve();
     };
@@ -523,13 +687,7 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
     };
 
     const openSelected = () => {
-      const filtered = filterAndSortListings(state.allListings, {
-        query: state.query,
-        type: state.typeFilter,
-        price: state.priceFilter,
-        sort: state.sort,
-      });
-      const selected = filtered[state.cursor];
+      const selected = getFiltered()[state.cursor];
       if (!selected) return;
       const url = marketplaceUrlForHref(selected.href);
       const opened = openBrowser(url);
@@ -538,13 +696,7 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
     };
 
     const copySelected = () => {
-      const filtered = filterAndSortListings(state.allListings, {
-        query: state.query,
-        type: state.typeFilter,
-        price: state.priceFilter,
-        sort: state.sort,
-      });
-      const selected = filtered[state.cursor];
+      const selected = getFiltered()[state.cursor];
       if (!selected) return;
       const slug = slugFromHref(selected.href);
       const ok = copyToClipboard(slug);
@@ -559,6 +711,33 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
       state.typeFilter = list[nextIdx] ?? null;
       state.cursor = 0;
       state.page = 0;
+      draw();
+    };
+
+    const cyclePrice = () => {
+      const idx = PRICE_ORDER.indexOf(state.priceFilter);
+      state.priceFilter = PRICE_ORDER[(idx + 1) % PRICE_ORDER.length]!;
+      state.cursor = 0;
+      state.page = 0;
+      draw();
+    };
+
+    const cycleSort = () => {
+      const idx = SORT_ORDER.indexOf(state.sort);
+      state.sort = SORT_ORDER[(idx + 1) % SORT_ORDER.length]!;
+      state.cursor = 0;
+      state.page = 0;
+      draw();
+    };
+
+    const changePage = (direction: 1 | -1) => {
+      const filtered = getFiltered();
+      if (filtered.length === 0) return;
+      const pageSize = computePageSize(process.stdout.rows ?? 26);
+      const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+      const nextPage = (state.page + direction + totalPages) % totalPages;
+      state.page = nextPage;
+      state.cursor = Math.min(filtered.length - 1, nextPage * pageSize);
       draw();
     };
 
@@ -578,39 +757,131 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
         });
     };
 
-    const onKeypress = (str: string | undefined, key: Key | undefined) => {
-      if (key?.ctrl && key.name === 'c') {
+    const handleMouse = (mouse: MouseEvent) => {
+      if (mouse.kind === 'wheelUp') {
+        const filtered = getFiltered();
+        if (filtered.length > 0 && !state.detailOpen) {
+          state.cursor = state.cursor > 0 ? state.cursor - 1 : filtered.length - 1;
+          syncPage();
+          draw();
+        }
+        return;
+      }
+      if (mouse.kind === 'wheelDown') {
+        const filtered = getFiltered();
+        if (filtered.length > 0 && !state.detailOpen) {
+          state.cursor = state.cursor < filtered.length - 1 ? state.cursor + 1 : 0;
+          syncPage();
+          draw();
+        }
+        return;
+      }
+
+      const action = findHitbox(currentHitboxes, mouse.col, mouse.row);
+      if (!action) return;
+
+      if (mouse.kind === 'rightClick') {
+        if (action.type === 'pageNext') changePage(-1);
+        return;
+      }
+
+      switch (action.type) {
+        case 'tab':
+          state.typeFilter = action.slug;
+          state.cursor = 0;
+          state.page = 0;
+          draw();
+          return;
+        case 'price':
+          cyclePrice();
+          return;
+        case 'sort':
+          cycleSort();
+          return;
+        case 'pageNext':
+          changePage(1);
+          return;
+        case 'pagePrev':
+          changePage(-1);
+          return;
+        case 'item':
+          if (state.cursor === action.index) {
+            state.detailOpen = true;
+          } else {
+            state.cursor = action.index;
+            syncPage();
+          }
+          draw();
+          return;
+        case 'search':
+          state.searchActive = !state.searchActive;
+          draw();
+          return;
+        case 'typeCycle':
+          cycleType(1);
+          return;
+        case 'detail':
+          if (getFiltered().length > 0) {
+            state.detailOpen = true;
+            draw();
+          }
+          return;
+        case 'open':
+          openSelected();
+          return;
+        case 'copy':
+          copySelected();
+          return;
+        case 'back':
+          if (state.detailOpen) {
+            state.detailOpen = false;
+            draw();
+          } else if (state.searchActive) {
+            state.searchActive = false;
+            state.query = '';
+            state.cursor = 0;
+            state.page = 0;
+            draw();
+          } else {
+            finish();
+          }
+          return;
+      }
+    };
+
+    const handleToken = (token: string) => {
+      if (token === '\x03') {
         finish();
         return;
       }
 
+      const mouse = parseSgrMouse(token);
+      if (mouse) {
+        handleMouse(mouse);
+        return;
+      }
+      if (token.startsWith('\x1b[<')) return; // ignore mouse release / motion
+
       if (state.detailOpen) {
-        if (key?.name === 'escape' || key?.name === 'q' || key?.name === 'backspace' || key?.name === 'left') {
+        if (token === '\x1b' || token === 'q' || token === '\x7f' || token === '\b' || token === '\x1b[D') {
           state.detailOpen = false;
           draw();
           return;
         }
-        if (key?.name === 'return' || key?.name === 'enter' || str === 'o') {
+        if (token === '\r' || token === '\n' || token === 'o') {
           openSelected();
           return;
         }
-        if (str === 'c') {
+        if (token === 'c') {
           copySelected();
-          return;
         }
         return;
       }
 
-      const filtered = filterAndSortListings(state.allListings, {
-        query: state.query,
-        type: state.typeFilter,
-        price: state.priceFilter,
-        sort: state.sort,
-      });
-      const pageSize = computePageSize(process.stdout.rows ?? 26);
+      const filtered = getFiltered();
 
       if (state.searchActive) {
-        if (key?.name === 'escape') {
+        if (token === '\x1b') {
           state.searchActive = false;
           state.query = '';
           state.cursor = 0;
@@ -618,19 +889,19 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
           draw();
           return;
         }
-        if (key?.name === 'return' || key?.name === 'enter') {
+        if (token === '\r' || token === '\n') {
           state.searchActive = false;
           draw();
           return;
         }
-        if (key?.name === 'backspace') {
+        if (token === '\x7f' || token === '\b') {
           state.query = state.query.slice(0, -1);
           state.cursor = 0;
           state.page = 0;
           draw();
           return;
         }
-        if (key?.name === 'down') {
+        if (token === '\x1b[B') {
           if (filtered.length > 0) {
             state.cursor = Math.min(filtered.length - 1, state.cursor + 1);
             syncPage();
@@ -638,7 +909,7 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
           }
           return;
         }
-        if (key?.name === 'up') {
+        if (token === '\x1b[A') {
           if (filtered.length > 0) {
             state.cursor = Math.max(0, state.cursor - 1);
             syncPage();
@@ -646,8 +917,8 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
           }
           return;
         }
-        if (str && !key?.ctrl && !key?.meta && str.length === 1 && str >= ' ') {
-          state.query += str;
+        if (!token.startsWith('\x1b') && token >= ' ') {
+          state.query += token;
           state.cursor = 0;
           state.page = 0;
           draw();
@@ -655,8 +926,8 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
         return;
       }
 
-      if (key?.name === 'q' || key?.name === 'escape') {
-        if (state.query && key?.name === 'escape') {
+      if (token === 'q' || token === '\x1b') {
+        if (state.query && token === '\x1b') {
           state.query = '';
           state.cursor = 0;
           state.page = 0;
@@ -666,8 +937,7 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
         finish();
         return;
       }
-
-      if (key?.name === 'up' || str === 'k') {
+      if (token === '\x1b[A' || token === 'k') {
         if (filtered.length > 0) {
           state.cursor = state.cursor > 0 ? state.cursor - 1 : filtered.length - 1;
           syncPage();
@@ -675,7 +945,7 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
         }
         return;
       }
-      if (key?.name === 'down' || str === 'j') {
+      if (token === '\x1b[B' || token === 'j') {
         if (filtered.length > 0) {
           state.cursor = state.cursor < filtered.length - 1 ? state.cursor + 1 : 0;
           syncPage();
@@ -683,72 +953,60 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
         }
         return;
       }
-      if (key?.name === 'left' || key?.name === 'pageup' || str === '[') {
-        if (filtered.length > 0) {
-          state.cursor = Math.max(0, state.cursor - pageSize);
-          syncPage();
-          draw();
-        }
+      if (token === '\x1b[D' || token === '\x1b[5~' || token === '[') {
+        changePage(-1);
         return;
       }
-      if (key?.name === 'right' || key?.name === 'pagedown' || str === ']') {
-        if (filtered.length > 0) {
-          state.cursor = Math.min(filtered.length - 1, state.cursor + pageSize);
-          syncPage();
-          draw();
-        }
+      if (token === '\x1b[C' || token === '\x1b[6~' || token === ']') {
+        changePage(1);
         return;
       }
-      if (str === 'g') {
+      if (token === 'g') {
         state.cursor = 0;
         syncPage();
         draw();
         return;
       }
-      if (str === 'G') {
+      if (token === 'G') {
         state.cursor = Math.max(0, filtered.length - 1);
         syncPage();
         draw();
         return;
       }
-      if (str === '/') {
+      if (token === '/') {
         state.searchActive = true;
         draw();
         return;
       }
-      if (str === 't' || key?.name === 'tab') {
-        cycleType(key?.shift ? -1 : 1);
+      if (token === 't' || token === '\t') {
+        cycleType(1);
         return;
       }
-      if (str === 'f') {
-        const idx = PRICE_ORDER.indexOf(state.priceFilter);
-        state.priceFilter = PRICE_ORDER[(idx + 1) % PRICE_ORDER.length]!;
-        state.cursor = 0;
-        state.page = 0;
-        draw();
+      if (token === '\x1b[Z') {
+        cycleType(-1);
         return;
       }
-      if (str === 's') {
-        const idx = SORT_ORDER.indexOf(state.sort);
-        state.sort = SORT_ORDER[(idx + 1) % SORT_ORDER.length]!;
-        state.cursor = 0;
-        state.page = 0;
-        draw();
+      if (token === 'f') {
+        cyclePrice();
         return;
       }
-      if (str === 'o') {
+      if (token === 's') {
+        cycleSort();
+        return;
+      }
+      if (token === 'o') {
         openSelected();
         return;
       }
-      if (str === 'c') {
+      if (token === 'c') {
         copySelected();
         return;
       }
-      if (str === 'r') {
+      if (token === 'r') {
         refresh();
         return;
       }
-      if (key?.name === 'return' || key?.name === 'enter') {
+      if (token === '\r' || token === '\n') {
         if (filtered.length > 0) {
           state.detailOpen = true;
           draw();
@@ -756,7 +1014,14 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
       }
     };
 
-    process.stdin.on('keypress', onKeypress);
+    const onData = (chunk: Buffer) => {
+      for (const token of splitInputTokens(chunk.toString('utf8'))) {
+        if (done) break;
+        handleToken(token);
+      }
+    };
+
+    process.stdin.on('data', onData);
     process.stdout.on('resize', onResize);
     draw();
   });

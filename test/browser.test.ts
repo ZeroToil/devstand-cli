@@ -1,11 +1,15 @@
 import { describe, expect, test } from 'bun:test';
 import type { CatalogueListing } from '../src/api';
 import {
+  buildBrowserLayout,
   computePageSize,
   extractTypes,
   filterAndSortListings,
+  findHitbox,
   paginateListings,
+  parseSgrMouse,
   renderBrowserFrame,
+  splitInputTokens,
   wrapPlain,
   type BrowserState,
 } from '../src/browser';
@@ -159,8 +163,20 @@ describe('marketplace browser helpers', () => {
     expect(frame).toContain('Marketplace');
     expect(frame).toContain('[All]');
     expect(frame).toContain('Alpha Guard');
+    expect(frame).not.toContain('Free');
+    expect(frame).toContain('Gamma Mod  $4.50');
     expect(frame).toContain('devstand.com/alpha');
     expect(frame).not.toContain('│');
+
+    const layout = buildBrowserLayout(state, { width: 84, height: 24 }, { isTTY: true, env: { NO_COLOR: '1' } });
+    const pluginTab = layout.hitboxes.find((box) => box.action.type === 'tab' && box.action.slug === 'plugin');
+    expect(pluginTab).toBeTruthy();
+    expect(findHitbox(layout.hitboxes, pluginTab!.colStart, pluginTab!.row)).toEqual({ type: 'tab', slug: 'plugin' });
+    const itemHit = layout.hitboxes.find((box) => box.action.type === 'item' && box.action.index === 0);
+    expect(itemHit).toBeTruthy();
+    expect(findHitbox(layout.hitboxes, 5, itemHit!.row)).toEqual({ type: 'item', index: 0 });
+    expect(layout.hitboxes.some((box) => box.action.type === 'sort')).toBe(true);
+    expect(layout.hitboxes.some((box) => box.action.type === 'price')).toBe(true);
 
     const detail = renderBrowserFrame(
       { ...state, detailOpen: true },
@@ -169,6 +185,15 @@ describe('marketplace browser helpers', () => {
     );
     expect(detail).toContain('https://www.devstand.com/alpha');
     expect(detail).toContain('Enter / o open');
+  });
+
+  test('parses SGR mouse clicks, scroll wheel, and mixed input tokens', () => {
+    expect(parseSgrMouse('\x1b[<0;12;3M')).toEqual({ kind: 'click', col: 12, row: 3 });
+    expect(parseSgrMouse('\x1b[<0;12;3m')).toBeNull();
+    expect(parseSgrMouse('\x1b[<2;80;1M')).toEqual({ kind: 'rightClick', col: 80, row: 1 });
+    expect(parseSgrMouse('\x1b[<64;10;10M')).toEqual({ kind: 'wheelUp', col: 10, row: 10 });
+    expect(parseSgrMouse('\x1b[<65;10;10M')).toEqual({ kind: 'wheelDown', col: 10, row: 10 });
+    expect(splitInputTokens('a\x1b[<0;5;3M\x1b[B')).toEqual(['a', '\x1b[<0;5;3M', '\x1b[B']);
   });
 
   test('keeps frame height identical across 0-line, 1-line, 2-line descriptions and empty results', () => {
