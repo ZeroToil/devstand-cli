@@ -16,12 +16,15 @@ import {
   resolveConfig,
 } from './auth';
 import {
+  claimProduct,
   downloadProduct,
   getCatalogue,
   getLibrary,
   getProfile,
   getReleases,
+  marketplaceUrlForHref,
   resolveLibraryItem,
+  resolveMarketplaceProduct,
   resolveRelease,
   searchMarketplace,
   type LibraryItem,
@@ -192,6 +195,7 @@ function interactiveCompleter(line: string): [string[], string] {
     'library',
     'releases',
     'download',
+    'claim',
     'browse',
     'search',
     'config',
@@ -544,16 +548,125 @@ async function commandReleases(parsed: ParsedArgs): Promise<void> {
   else printReleases(item, releases);
 }
 
+async function commandClaim(parsed: ParsedArgs): Promise<void> {
+  if (parsed.positional.length !== 1) {
+    throw new CliError('claim accepts one product argument. Example: devstand claim easyplacefix');
+  }
+  const json = hasFlag(parsed.flags, 'json');
+  const query = parsed.positional[0]!;
+  const product = await withSpinner(
+    'Finding product on Devstand...',
+    () => resolveMarketplaceProduct(query, stringFlag(parsed.flags, 'api-url')),
+    { silent: json, clearOnSuccess: true },
+  );
+  if (!product.isFree) {
+    const pricePart = product.price ? ` (${product.price})` : '';
+    throw new CliError(
+      `"${product.title}" is a paid product${pricePart}. Purchase it at ${marketplaceUrlForHref(product.href)}.`,
+    );
+  }
+
+  const claimResult = await withSpinner(
+    `Adding ${product.title} to your library...`,
+    () => claimProduct(product.productId),
+    { silent: json, clearOnSuccess: true },
+  );
+
+  if (json) {
+    printJson({
+      claimed: true,
+      alreadyOwned: claimResult.alreadyOwned,
+      product: {
+        id: product.productId,
+        slug: product.slug,
+        title: product.title,
+      },
+    });
+    return;
+  }
+
+  const s = style();
+  const sym = symbols();
+  if (isRichOutput(process.stdout)) {
+    const message = claimResult.alreadyOwned
+      ? `${s.hex(PALETTE.amber)(sym.info)} ${s.bold(product.title)} is already in your library.`
+      : `${s.hex(PALETTE.success)(sym.success)} Added ${s.bold(product.title)} to your library.`;
+    console.log(
+      renderCard(
+        `${message}\n${s.hex(PALETTE.muted)(`Run devstand download ${product.slug} to download it.`)}`,
+        {
+          title: claimResult.alreadyOwned ? 'Already owned' : 'Claimed',
+          tone: claimResult.alreadyOwned ? 'amber' : 'success',
+        },
+      ),
+    );
+    return;
+  }
+  console.log(
+    claimResult.alreadyOwned
+      ? `${product.title} is already in your library.`
+      : `Added ${product.title} to your library.`,
+  );
+}
+
 async function commandDownload(parsed: ParsedArgs): Promise<void> {
   if (parsed.positional.length > 1) throw new CliError('download accepts one product argument.');
   const json = hasFlag(parsed.flags, 'json');
-  const item = await requireProduct(parsed.positional[0], json);
+  const query = parsed.positional[0];
+  if (!query) throw new CliError('Missing product. Pass a product ID or slug.');
+
+  const libraryItems = await withSpinner('Resolving product...', () => getLibrary(), {
+    silent: json,
+    clearOnSuccess: true,
+  });
+
+  let item: LibraryItem | null = null;
+  let targetProductId: number;
+  let targetSlug: string;
+  let targetTitle: string;
+  let claimed = false;
+
+  try {
+    item = resolveLibraryItem(libraryItems, query);
+    targetProductId = item.productId;
+    targetSlug = item.slug;
+    targetTitle = item.title;
+  } catch (libraryError) {
+    if (!(libraryError instanceof CliError) || !/No library product matches/i.test(libraryError.message)) {
+      throw libraryError;
+    }
+
+    const marketplace = await withSpinner(
+      'Checking Devstand marketplace...',
+      () => resolveMarketplaceProduct(query, stringFlag(parsed.flags, 'api-url')),
+      { silent: json, clearOnSuccess: true },
+    ).catch(() => null);
+
+    if (!marketplace) throw libraryError;
+    if (!marketplace.isFree) {
+      const pricePart = marketplace.price ? ` (${marketplace.price})` : '';
+      throw new CliError(
+        `"${marketplace.title}" is a paid product${pricePart}. Purchase it at ${marketplaceUrlForHref(marketplace.href)}.`,
+      );
+    }
+
+    const claimResult = await withSpinner(
+      `Adding free product ${marketplace.title} to your library...`,
+      () => claimProduct(marketplace.productId),
+      { silent: json, clearOnSuccess: true },
+    );
+    claimed = !claimResult.alreadyOwned;
+    targetProductId = marketplace.productId;
+    targetSlug = marketplace.slug;
+    targetTitle = marketplace.title;
+  }
+
   const releaseQuery = stringFlag(parsed.flags, 'release');
   let releaseId: string | undefined;
   let selectedRelease: Release | null = null;
 
   if (releaseQuery) {
-    const releases = await withSpinner(`Finding release ${releaseQuery}...`, () => getReleases(item.productId), {
+    const releases = await withSpinner(`Finding release ${releaseQuery}...`, () => getReleases(targetProductId), {
       silent: json,
       clearOnSuccess: true,
     });
@@ -561,11 +674,11 @@ async function commandDownload(parsed: ParsedArgs): Promise<void> {
     releaseId = selectedRelease?.id;
   }
 
-  const reporter = createDownloadReporter({ label: item.slug, silent: json });
+  const reporter = createDownloadReporter({ label: targetSlug, silent: json });
   let result;
   try {
     result = await downloadProduct({
-      productId: item.productId,
+      productId: targetProductId,
       releaseId,
       output: stringFlag(parsed.flags, 'output'),
       force: hasFlag(parsed.flags, 'force'),
@@ -577,13 +690,19 @@ async function commandDownload(parsed: ParsedArgs): Promise<void> {
 
   if (json) {
     printJson({
-      product: { id: item.productId, slug: item.slug, title: item.title },
+      product: { id: targetProductId, slug: targetSlug, title: targetTitle },
+      claimed,
       release: selectedRelease,
       file: result,
     });
     return;
   }
   if (isRichOutput(process.stdout)) {
+    if (claimed) {
+      const s = style();
+      const sym = symbols();
+      console.log(`${s.hex(PALETTE.success)(sym.success)} Added ${s.bold(targetTitle)} to your library.`);
+    }
     console.log(
       renderDownloadCompleteCard({
         filename: result.filename,
@@ -595,6 +714,7 @@ async function commandDownload(parsed: ParsedArgs): Promise<void> {
     );
     return;
   }
+  if (claimed) console.log(`Added ${targetTitle} to your library.`);
   console.log(`Downloaded ${result.filename} (${formatBytes(result.bytes)})`);
   console.log(result.path);
 }
@@ -812,6 +932,9 @@ async function dispatch(parsed: ParsedArgs): Promise<void> {
       return;
     case 'download':
       await commandDownload(parsed);
+      return;
+    case 'claim':
+      await commandClaim(parsed);
       return;
     case 'browse':
       await commandBrowse(parsed);

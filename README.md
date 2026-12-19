@@ -54,7 +54,8 @@ devstand download 42 --release 018f... --output plugin.jar --force
 | `whoami` | Show the signed-in profile |
 | `library` | List products in your buyer library |
 | `releases <product>` | List published releases for a product |
-| `download <product>` | Download the latest or selected release |
+| `download <product>` | Download the latest or selected release (auto-claims free products) |
+| `claim <product>` | Add a free product to your buyer library |
 | `browse` | Browse published products across Devstand |
 | `search <query>` | Search products across the Devstand marketplace |
 | `config` | Show endpoint and credential configuration |
@@ -66,7 +67,7 @@ Download options: `--release`, `--output` / `-o`, `--force` / `-f`.
 
 Browse options: `--type <slug>`, `--sort <newest|rating|price-asc|price-desc|name>`, `--free`, `--paid`, `--page <n>`, `--limit <count>` (works without signing in).
 
-In the interactive menu, **Marketplace → Browse catalog** opens a live paginated browser with arrow-key navigation (`↑`/`↓`), page flipping (`←`/`→`), live search (`/`), type tabs (`t` / `Tab`), price filter (`f`), sort cycling (`s`), inline preview, copy slug (`c`), and quick open on `devstand.com` (`o` / `Enter`).
+In the interactive menu, **Marketplace → Browse catalog** opens a live paginated browser with arrow-key navigation (`↑`/`↓`), mouse click support, page flipping (`←`/`→`), live search (`/`), type tabs (`t` / `Tab`), price filter (`f`), sort cycling (`s`), claim (`g`), claim & download (`d`) for free products, copy slug (`c`), quick open on `devstand.com` (`o` / `Enter`), and `?` for all shortcuts.
 
 Search works without signing in as well: `devstand search xeno`.
 

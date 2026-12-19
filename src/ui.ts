@@ -945,7 +945,8 @@ Commands:
   whoami                Show the signed-in profile
   library               List products in your buyer library
   releases <product>    List published releases for a product
-  download <product>    Download the latest or selected release
+  download <product>    Download the latest or selected release (auto-claims free products)
+  claim <product>       Add a free product to your buyer library
   browse                Browse published products on Devstand
   search <query>        Search products across the Devstand marketplace
   config                Show CLI endpoint and credential configuration
@@ -1011,7 +1012,8 @@ Local API example:
     line(cmd('whoami'), 'Show the signed-in profile'),
     line(cmd('library'), 'List products in your buyer library'),
     line(`${cmd('releases')} ${muted('<product>')}`, 'List published releases for a product'),
-    line(`${cmd('download')} ${muted('<product>')}`, 'Download the latest or selected release'),
+    line(`${cmd('download')} ${muted('<product>')}`, 'Download release (auto-claims free products)'),
+    line(`${cmd('claim')} ${muted('<product>')}`, 'Add a free product to your buyer library'),
     line(cmd('browse'), 'Browse published products on Devstand'),
     line(`${cmd('search')} ${muted('<query>')}`, 'Search products across the Devstand marketplace'),
     line(cmd('config'), 'Show CLI endpoint and credential configuration'),

@@ -49,6 +49,8 @@ export type HitAction =
   | { type: 'detail' }
   | { type: 'open' }
   | { type: 'copy' }
+  | { type: 'claim' }
+  | { type: 'download' }
   | { type: 'help' }
   | { type: 'back' };
 
@@ -342,6 +344,8 @@ export function buildBrowserLayout(
       ['f', 'Cycle price filter (all / free / paid)'],
       ['s', 'Cycle sort (newest, rating, price, name)'],
       ['Enter', 'Open full product details'],
+      ['d', 'Claim & download free product'],
+      ['g', 'Add free product to library'],
       ['o', 'Open selected product on devstand.com'],
       ['c', 'Copy product slug to clipboard'],
       ['r', 'Refresh catalog from Devstand API'],
@@ -372,9 +376,15 @@ export function buildBrowserLayout(
         lines.push(`  ${s.hex(PALETTE.success)(state.toast)}`);
       } else {
         const items: Array<{ key: string; label: string; action: HitAction }> = [
-          { key: 'Enter / o', label: 'open on devstand.com', action: { type: 'open' } },
+          ...(selected.isFree
+            ? ([
+                { key: 'd', label: 'claim & download', action: { type: 'download' } },
+                { key: 'g', label: 'add to library', action: { type: 'claim' } },
+              ] as Array<{ key: string; label: string; action: HitAction }>)
+            : []),
+          { key: 'o', label: 'open web', action: { type: 'open' } },
           { key: 'c', label: 'copy slug', action: { type: 'copy' } },
-          { key: 'q / Esc', label: 'back', action: { type: 'back' } },
+          { key: 'q', label: 'back', action: { type: 'back' } },
         ];
         let col = 3; // 1-based after "  "
         const rendered = items.map((entry) => {
@@ -644,7 +654,16 @@ function disableMouse(): void {
   }
 }
 
-export async function runMarketplaceBrowser(initialListings: CatalogueListing[]): Promise<void> {
+export type BrowserOutcome = { action: 'download'; listing: CatalogueListing } | null;
+
+export type BrowserOptions = {
+  onClaim?: (listing: CatalogueListing) => Promise<{ ok: boolean; message: string }>;
+};
+
+export async function runMarketplaceBrowser(
+  initialListings: CatalogueListing[],
+  options: BrowserOptions = {},
+): Promise<BrowserOutcome> {
   const alreadyAlt = isAltScreenActive();
   if (!alreadyAlt) enterAltScreen();
   enableMouse();
@@ -665,6 +684,8 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
   };
 
   let currentHitboxes: Hitbox[] = [];
+  let outcome: BrowserOutcome = null;
+  let claiming = false;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   const flash = (message: string) => {
     state.toast = message;
@@ -728,6 +749,49 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
       disableMouse();
       if (!alreadyAlt) exitAltScreen();
       resolve();
+    };
+
+    const claimSelected = () => {
+      const selected = getFiltered()[state.cursor];
+      if (!selected || claiming) return;
+      if (!selected.isFree) {
+        flash('Only free products can be claimed from the CLI');
+        draw();
+        return;
+      }
+      if (!options.onClaim) {
+        flash('Sign in to add free products to your library');
+        draw();
+        return;
+      }
+      claiming = true;
+      flash(`Adding ${selected.title}…`);
+      draw();
+      void options
+        .onClaim(selected)
+        .then((res) => {
+          flash(res.message);
+          draw();
+        })
+        .catch((error) => {
+          flash(error instanceof Error ? error.message : 'Claim failed');
+          draw();
+        })
+        .finally(() => {
+          claiming = false;
+        });
+    };
+
+    const downloadSelected = () => {
+      const selected = getFiltered()[state.cursor];
+      if (!selected) return;
+      if (!selected.isFree) {
+        flash(`Paid product (${selected.price || 'paid'}) — press o to view`);
+        draw();
+        return;
+      }
+      outcome = { action: 'download', listing: selected };
+      finish();
     };
 
     const onResize = () => {
@@ -887,6 +951,12 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
         case 'copy':
           copySelected();
           return;
+        case 'claim':
+          claimSelected();
+          return;
+        case 'download':
+          downloadSelected();
+          return;
         case 'help':
           state.helpOpen = !state.helpOpen;
           draw();
@@ -939,6 +1009,14 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
         }
         if (token === 'c') {
           copySelected();
+          return;
+        }
+        if (token === 'g') {
+          claimSelected();
+          return;
+        }
+        if (token === 'd') {
+          downloadSelected();
         }
         return;
       }
@@ -1067,6 +1145,14 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
         copySelected();
         return;
       }
+      if (token === 'g') {
+        claimSelected();
+        return;
+      }
+      if (token === 'd') {
+        downloadSelected();
+        return;
+      }
       if (token === 'r') {
         refresh();
         return;
@@ -1095,4 +1181,6 @@ export async function runMarketplaceBrowser(initialListings: CatalogueListing[])
     process.stdout.on('resize', onResize);
     draw();
   });
+
+  return outcome;
 }

@@ -13,14 +13,17 @@ import {
   text,
 } from '@clack/prompts';
 import {
+  claimProduct,
   downloadProduct,
   getCatalogue,
   getLibrary,
   getProfile,
   getReleases,
   marketplaceUrlForHref,
+  resolveProductIdFromListing,
   searchMarketplace,
   slugFromHref,
+  type CatalogueListing,
   type LibraryItem,
   type Profile,
   type Release,
@@ -576,8 +579,13 @@ async function runInteractiveWhoami(): Promise<Profile | null> {
   }
 }
 
-async function runInteractiveBrowse(version: string, profile: Profile | null, signedIn: boolean): Promise<void> {
-  renderHeader(version, profile, signedIn);
+async function runInteractiveBrowse(
+  version: string,
+  state: { profile: Profile | null; signedIn: boolean },
+  settings: CliSettings,
+  onDownloaded: (summary: string) => void,
+): Promise<void> {
+  renderHeader(version, state.profile, state.signedIn);
   const spin = makeSpinner();
   spin.start('Loading Devstand marketplace...');
   let allListings;
@@ -591,7 +599,86 @@ async function runInteractiveBrowse(version: string, profile: Profile | null, si
     return;
   }
 
-  await runMarketplaceBrowser(allListings);
+  const ensureSignedIn = async (): Promise<boolean> => {
+    if (state.signedIn) return true;
+    renderHeader(version, state.profile, state.signedIn);
+    const shouldLogin = await confirm({
+      message: 'Sign in with your browser to add & download free products?',
+      active: 'Yes, sign in',
+      inactive: 'Cancel',
+      initialValue: true,
+    });
+    if (isCancel(shouldLogin) || !shouldLogin) return false;
+    const loaded = await runInteractiveLogin();
+    const stored = await loadStoredAuth().catch(() => null);
+    state.signedIn = Boolean(stored);
+    if (loaded) state.profile = loaded;
+    return state.signedIn;
+  };
+
+  while (true) {
+    const result = await runMarketplaceBrowser(allListings, {
+      onClaim: async (listing: CatalogueListing) => {
+        if (!state.signedIn) {
+          return { ok: false, message: 'Sign in first to add free products' };
+        }
+        const productId = await resolveProductIdFromListing(listing);
+        const claimed = await claimProduct(productId);
+        return {
+          ok: true,
+          message: claimed.alreadyOwned
+            ? `${listing.title} is already in your library`
+            : `Added ${listing.title} to your library`,
+        };
+      },
+    });
+
+    if (!result || result.action !== 'download') return;
+
+    const listing = result.listing;
+    if (!(await ensureSignedIn())) continue;
+
+    renderHeader(version, state.profile, state.signedIn);
+    const claimSpin = makeSpinner();
+    claimSpin.start(`Preparing ${listing.title}...`);
+    let productId: number;
+    let item: LibraryItem;
+    try {
+      productId = await resolveProductIdFromListing(listing);
+      const claimRes = await claimProduct(productId);
+      const library = await getLibrary();
+      const found = library.find((entry) => entry.productId === productId);
+      item = found ?? {
+        entitlementId: '',
+        productId,
+        title: listing.title,
+        slug: slugFromHref(listing.href),
+        iconUrl: listing.iconUrl ?? null,
+        authorName: listing.author,
+        authorHref: listing.authorHref,
+        isFree: true,
+        priceCents: 0,
+        source: 'free_claim',
+        status: 'active',
+        acquiredAt: new Date().toISOString(),
+        latestRelease: null,
+        hasDownload: true,
+      };
+      claimSpin.stop(
+        claimRes.alreadyOwned
+          ? `${listing.title} is already in your library.`
+          : `Added ${listing.title} to your library.`,
+      );
+    } catch (error) {
+      claimSpin.error('Could not add product to your library.');
+      log.error(formatError(error));
+      await pauseToMenu();
+      continue;
+    }
+
+    await runInteractiveDownload(item, undefined, onDownloaded, settings.defaultDownloadDir);
+    await pauseToMenu();
+  }
 }
 
 async function runInteractiveSearch(version: string, profile: Profile | null, signedIn: boolean): Promise<void> {
@@ -741,21 +828,26 @@ async function runLibraryHub(
   }
 }
 
-async function runMarketplaceHub(version: string, profile: Profile | null, signedIn: boolean): Promise<void> {
+async function runMarketplaceHub(
+  version: string,
+  state: { profile: Profile | null; signedIn: boolean },
+  settings: CliSettings,
+  onDownloaded: (summary: string) => void,
+): Promise<void> {
   const s = createStyler();
   while (true) {
-    renderHeader(version, profile, signedIn);
+    renderHeader(version, state.profile, state.signedIn);
     const choice = await select<'browse' | 'search' | 'back'>({
       message: s.hex(PALETTE.flame).bold('Marketplace'),
       options: [
-        { value: 'browse', label: 'Browse catalog', hint: 'Filter & inspect all published products' },
+        { value: 'browse', label: 'Browse catalog', hint: 'Filter, claim free & open products' },
         { value: 'search', label: 'Search products', hint: 'Find products & studios across Devstand' },
         { value: 'back', label: 'Back' },
       ],
     });
     if (isCancel(choice) || choice === 'back') return;
-    if (choice === 'browse') await runInteractiveBrowse(version, profile, signedIn);
-    else await runInteractiveSearch(version, profile, signedIn);
+    if (choice === 'browse') await runInteractiveBrowse(version, state, settings, onDownloaded);
+    else await runInteractiveSearch(version, state.profile, state.signedIn);
   }
 }
 
@@ -1036,7 +1128,7 @@ export async function runInteractiveMenu(version: string): Promise<MenuExitReaso
           );
           break;
         case 'marketplace':
-          await runMarketplaceHub(version, state.profile, state.signedIn);
+          await runMarketplaceHub(version, state, settings, (summary) => downloadedSummaries.push(summary));
           break;
         case 'account':
           await runAccountHub(version, state);

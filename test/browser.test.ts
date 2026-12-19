@@ -189,7 +189,16 @@ describe('marketplace browser helpers', () => {
       { isTTY: true, env: { NO_COLOR: '1' } },
     );
     expect(detail).toContain('https://www.devstand.com/alpha');
-    expect(detail).toContain('Enter / o open');
+    expect(detail).toContain('claim & download');
+    expect(detail).toContain('add to library');
+
+    const paidDetail = renderBrowserFrame(
+      { ...state, cursor: 2, detailOpen: true },
+      { width: 84, height: 24 },
+      { isTTY: true, env: { NO_COLOR: '1' } },
+    );
+    expect(paidDetail).not.toContain('claim & download');
+    expect(paidDetail).not.toContain('add to library');
 
     const help = renderBrowserFrame(
       { ...state, helpOpen: true },
@@ -197,6 +206,7 @@ describe('marketplace browser helpers', () => {
       { isTTY: true, env: { NO_COLOR: '1' } },
     );
     expect(help).toContain('Marketplace shortcuts');
+    expect(help).toContain('Claim & download free product');
     expect(help).toContain('Refresh catalog');
     expect(frame).toContain('? help');
     expect(frame).not.toContain('https://www.devstand.com/alpha');

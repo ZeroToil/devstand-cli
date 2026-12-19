@@ -76,12 +76,14 @@ async function apiJson<T>(path: string): Promise<T> {
 }
 
 export type CatalogueListing = {
+  productId?: number;
   href: string;
   productType: { slug: string; name: string } | null;
   title: string;
   author: string;
   authorHref: string;
   authorVerified: boolean;
+  iconUrl?: string | null;
   tags: string[];
   categories: string[];
   platforms: string;
@@ -94,6 +96,11 @@ export type CatalogueListing = {
   sortDate: string | null;
   reviewCount: number;
   averageRating: number | null;
+};
+
+export type ClaimProductResult = {
+  ok: true;
+  alreadyOwned: boolean;
 };
 
 export type SearchHit = {
@@ -161,6 +168,118 @@ export async function searchMarketplace(
     products: Array.isArray(body.products) ? body.products : [],
     organizations: Array.isArray(body.organizations) ? body.organizations : [],
     users: Array.isArray(body.users) ? body.users : [],
+  };
+}
+
+export function productIdFromIconUrl(iconUrl: string | null | undefined): number | null {
+  if (!iconUrl) return null;
+  const match = /\/cdn\/(\d+)\//.exec(iconUrl);
+  if (!match?.[1]) return null;
+  const parsed = Number(match[1]);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+export async function resolveProductIdFromListing(
+  listing: CatalogueListing,
+  apiUrlOverride?: string,
+): Promise<number> {
+  if (typeof listing.productId === 'number' && Number.isSafeInteger(listing.productId) && listing.productId > 0) {
+    return listing.productId;
+  }
+  const fromIcon = productIdFromIconUrl(listing.iconUrl);
+  if (fromIcon) return fromIcon;
+
+  const slug = slugFromHref(listing.href);
+  const result = await searchMarketplace(slug, { apiUrl: apiUrlOverride });
+  const exact = result.products.find((hit) => slugFromHref(hit.href).toLowerCase() === slug.toLowerCase());
+  const parsed = exact ? Number(exact.id) : NaN;
+  if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+
+  throw new CliError(`Could not determine the numeric product ID for "${listing.title}".`);
+}
+
+export type ResolvedMarketplaceProduct = {
+  productId: number;
+  slug: string;
+  title: string;
+  isFree: boolean;
+  price: string;
+  href: string;
+  listing?: CatalogueListing;
+};
+
+export async function resolveMarketplaceProduct(
+  query: string,
+  apiUrlOverride?: string,
+): Promise<ResolvedMarketplaceProduct> {
+  const trimmed = query.trim();
+  if (!trimmed) throw new CliError('Product is required.');
+
+  const numericId = Number(trimmed);
+  const isNumeric = Number.isInteger(numericId) && numericId > 0;
+  const listings = await getCatalogue({ apiUrl: apiUrlOverride });
+  const lowered = trimmed.toLowerCase();
+
+  let matched: CatalogueListing | undefined;
+  if (isNumeric) {
+    matched = listings.find(
+      (item) => item.productId === numericId || productIdFromIconUrl(item.iconUrl) === numericId,
+    );
+    if (!matched) {
+      return {
+        productId: numericId,
+        slug: String(numericId),
+        title: `Product #${numericId}`,
+        isFree: true,
+        price: 'Free',
+        href: `/${numericId}`,
+      };
+    }
+  } else {
+    matched = listings.find((item) => slugFromHref(item.href).toLowerCase() === lowered);
+    if (!matched) {
+      const partial = listings.filter(
+        (item) =>
+          slugFromHref(item.href).toLowerCase().includes(lowered) ||
+          item.title.toLowerCase().includes(lowered),
+      );
+      if (partial.length === 1) {
+        matched = partial[0];
+      } else if (partial.length > 1) {
+        const names = partial.slice(0, 5).map((item) => slugFromHref(item.href)).join(', ');
+        throw new CliError(`More than one marketplace product matches "${query}": ${names}`);
+      }
+    }
+  }
+
+  if (!matched) {
+    throw new CliError(`No marketplace product matches "${query}". Run devstand search ${query}.`);
+  }
+
+  const productId = await resolveProductIdFromListing(matched, apiUrlOverride);
+  return {
+    productId,
+    slug: slugFromHref(matched.href),
+    title: matched.title,
+    isFree: matched.isFree,
+    price: matched.price || (matched.isFree ? 'Free' : ''),
+    href: matched.href,
+    listing: matched,
+  };
+}
+
+export async function claimProduct(productId: number): Promise<ClaimProductResult> {
+  const { response } = await apiFetch(`/app/library/${productId}/claim`, {
+    method: 'POST',
+  });
+  if (!response.ok) {
+    if (response.status === 401) throw new CliError('Your Devstand session was rejected. Run devstand login again.');
+    throw new CliError(await parseErrorMessage(response));
+  }
+  const body = (await response.json()) as { ok?: boolean; alreadyOwned?: boolean };
+  return {
+    ok: true,
+    alreadyOwned: body.alreadyOwned === true,
   };
 }
 
