@@ -3,7 +3,16 @@ import { mkdir, rename, rm, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Readable, Transform } from 'node:stream';
-import { CliError, getValidStoredAuth, parseErrorMessage, type StoredAuth } from './auth';
+import {
+  CliError,
+  DEFAULT_API_URL,
+  DEFAULT_AUTH_URL,
+  getValidStoredAuth,
+  loadStoredAuth,
+  parseErrorMessage,
+  resolveConfig,
+  type StoredAuth,
+} from './auth';
 
 export type Profile = {
   id: string;
@@ -64,6 +73,95 @@ async function apiJson<T>(path: string): Promise<T> {
     throw new CliError(await parseErrorMessage(response));
   }
   return (await response.json()) as T;
+}
+
+export type CatalogueListing = {
+  href: string;
+  productType: { slug: string; name: string } | null;
+  title: string;
+  author: string;
+  authorHref: string;
+  authorVerified: boolean;
+  tags: string[];
+  categories: string[];
+  platforms: string;
+  compatibility: string;
+  release: string;
+  price: string;
+  priceCents: number | null;
+  isFree: boolean;
+  description: string | null;
+  sortDate: string | null;
+  reviewCount: number;
+  averageRating: number | null;
+};
+
+export type SearchHit = {
+  kind: string;
+  id: string;
+  title: string;
+  subtitle: string | null;
+  href: string;
+  imageUrl: string | null;
+};
+
+export type MarketplaceSearchResult = {
+  products: SearchHit[];
+  organizations: SearchHit[];
+  users: SearchHit[];
+};
+
+export function marketplaceUrlForHref(href: string, authUrl = DEFAULT_AUTH_URL): string {
+  const origin = new URL(authUrl).origin;
+  const normalizedPath = href.startsWith('/') ? href : `/${href}`;
+  return `${origin}${normalizedPath}`;
+}
+
+export function slugFromHref(href: string): string {
+  return href.replace(/^\/+/, '');
+}
+
+async function publicApiBase(overrideApiUrl?: string): Promise<string> {
+  const stored = await loadStoredAuth().catch(() => null);
+  return resolveConfig({ apiUrl: overrideApiUrl ?? process.env.DEVSTAND_API_URL }, stored).apiUrl ?? DEFAULT_API_URL;
+}
+
+async function publicApiJson<T>(path: string, apiUrlOverride?: string): Promise<T> {
+  const baseUrl = await publicApiBase(apiUrlOverride);
+  const response = await fetch(`${baseUrl}${path}`);
+  if (!response.ok) {
+    throw new CliError(await parseErrorMessage(response));
+  }
+  return (await response.json()) as T;
+}
+
+export async function getCatalogue(options: { type?: string; apiUrl?: string } = {}): Promise<CatalogueListing[]> {
+  const params = new URLSearchParams();
+  if (options.type?.trim()) params.set('type', options.type.trim());
+  const query = params.toString();
+  const body = await publicApiJson<{ listings?: CatalogueListing[] }>(
+    `/catalogue${query ? `?${query}` : ''}`,
+    options.apiUrl,
+  );
+  return Array.isArray(body.listings) ? body.listings : [];
+}
+
+export async function searchMarketplace(
+  query: string,
+  options: { apiUrl?: string } = {},
+): Promise<MarketplaceSearchResult> {
+  const trimmed = query.trim();
+  if (!trimmed) throw new CliError('Search query is required.');
+  if (trimmed.length > 80) throw new CliError('Search query must be 80 characters or shorter.');
+  const body = await publicApiJson<Partial<MarketplaceSearchResult>>(
+    `/search?q=${encodeURIComponent(trimmed)}`,
+    options.apiUrl,
+  );
+  return {
+    products: Array.isArray(body.products) ? body.products : [],
+    organizations: Array.isArray(body.organizations) ? body.organizations : [],
+    users: Array.isArray(body.users) ? body.users : [],
+  };
 }
 
 export async function getProfile(): Promise<Profile> {
@@ -216,18 +314,33 @@ export async function resolveDownloadPath(output: string | undefined, filename: 
   return expanded;
 }
 
+export type DownloadProgress = {
+  downloadedBytes: number;
+  totalBytes: number | null;
+  filename: string;
+  elapsedMs: number;
+};
+
 export type DownloadedFile = {
   path: string;
   filename: string;
   bytes: number;
   releaseId: string | null;
+  elapsedMs: number;
 };
+
+export function parseContentLength(value: string | null): number | null {
+  if (!value) return null;
+  const parsed = Number(value.trim());
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
 
 export async function downloadProduct(input: {
   productId: number;
   releaseId?: string;
   output?: string;
   force?: boolean;
+  onProgress?: (progress: DownloadProgress) => void;
 }): Promise<DownloadedFile> {
   const query = input.releaseId ? `?release=${encodeURIComponent(input.releaseId)}` : '';
   const response = await fetchDownloadResponse(`/app/library/${input.productId}/download${query}`);
@@ -235,16 +348,25 @@ export async function downloadProduct(input: {
   const filename = safeFilename(
     filenameFromContentDisposition(response.headers.get('content-disposition')) ?? `product-${input.productId}.bin`,
   );
+  const totalBytes = parseContentLength(response.headers.get('content-length'));
   const path = await resolveDownloadPath(input.output, filename);
   if (!input.force && (await stat(path).catch(() => null))) {
     throw new CliError(`File already exists: ${path}. Pass --force to overwrite it.`);
   }
   await mkdir(dirname(path), { recursive: true });
 
+  const startedAt = Date.now();
   let bytes = 0;
+  input.onProgress?.({ downloadedBytes: 0, totalBytes, filename, elapsedMs: 0 });
   const counter = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
       bytes += chunk.byteLength;
+      input.onProgress?.({
+        downloadedBytes: bytes,
+        totalBytes,
+        filename,
+        elapsedMs: Date.now() - startedAt,
+      });
       callback(null, chunk);
     },
   });
@@ -258,6 +380,12 @@ export async function downloadProduct(input: {
       const buffer = Buffer.from(await response.arrayBuffer());
       bytes = buffer.byteLength;
       await pipeline(Readable.from(buffer), createWriteStream(temporaryPath));
+      input.onProgress?.({
+        downloadedBytes: bytes,
+        totalBytes: totalBytes ?? bytes,
+        filename,
+        elapsedMs: Date.now() - startedAt,
+      });
     }
     if (input.force) await rm(path, { force: true });
     await rename(temporaryPath, path);
@@ -271,5 +399,6 @@ export async function downloadProduct(input: {
     filename,
     bytes,
     releaseId: input.releaseId ?? null,
+    elapsedMs: Date.now() - startedAt,
   };
 }
