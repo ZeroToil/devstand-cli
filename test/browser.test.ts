@@ -170,4 +170,38 @@ describe('marketplace browser helpers', () => {
     expect(detail).toContain('https://www.devstand.com/alpha');
     expect(detail).toContain('Enter / o open');
   });
+
+  test('keeps frame height identical across 0-line, 1-line, 2-line descriptions and empty results', () => {
+    const opts = { isTTY: true, env: { NO_COLOR: '1' } };
+    const dims = { width: 80, height: 26 };
+    const mixed = [
+      makeListing({ href: '/empty-desc', description: null }),
+      makeListing({ href: '/one-line', description: 'Short one-line description.' }),
+      makeListing({
+        href: '/two-line',
+        description:
+          'Prevent unauthorized PvP on your server with dynamic warning scaling, automated bans, and full inventory protection.',
+      }),
+    ];
+    const base: BrowserState = {
+      allListings: mixed,
+      query: '',
+      searchActive: false,
+      typeFilter: null,
+      priceFilter: 'all',
+      sort: 'newest',
+      cursor: 0,
+      page: 0,
+      toast: null,
+      detailOpen: false,
+    };
+
+    const h0 = renderBrowserFrame({ ...base, cursor: 0 }, dims, opts).split('\n').length;
+    const h1 = renderBrowserFrame({ ...base, cursor: 1 }, dims, opts).split('\n').length;
+    const h2 = renderBrowserFrame({ ...base, cursor: 2 }, dims, opts).split('\n').length;
+    const hEmpty = renderBrowserFrame({ ...base, query: 'no-such-item' }, dims, opts).split('\n').length;
+    expect(h1).toBe(h0);
+    expect(h2).toBe(h0);
+    expect(hEmpty).toBe(h0);
+  });
 });

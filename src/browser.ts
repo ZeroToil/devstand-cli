@@ -326,8 +326,8 @@ export function renderBrowserFrame(
   if (filtered.length === 0) {
     lines.push(`  ${s.hex(PALETTE.muted)('No products match the current filters.')}`);
     lines.push(`  ${s.hex(PALETTE.muted)('Press Esc or f/t to reset filters.')}`);
-    const padRows = Math.max(0, pageSize * 3 - 3);
-    for (let i = 0; i < padRows; i += 1) lines.push('');
+    const expectedRows = pageSize * 3 - 1;
+    for (let i = 2; i < expectedRows; i += 1) lines.push('');
   } else {
     for (let i = 0; i < pageSlice.items.length; i += 1) {
       const listing = pageSlice.items[i]!;
@@ -368,17 +368,20 @@ export function renderBrowserFrame(
     for (let i = usedRows; i < expectedRows; i += 1) lines.push('');
   }
 
-  // Live inspector strip for highlighted product
+  // Live inspector strip for highlighted product (always exactly 3 rows so keybar never jumps)
   lines.push(s.hex(PALETTE.border)(ruleChar.repeat(width)));
   const selected = filtered[clampedCursor];
   if (selected) {
     const descLines = wrapPlain(selected.description ?? '', width - 4, 2);
-    if (descLines.length > 0) {
-      for (const descLine of descLines) {
-        lines.push(`  ${descLine}`);
-      }
-    } else {
+    if (descLines.length === 0) {
       lines.push(`  ${s.hex(PALETTE.muted)('No description provided.')}`);
+      lines.push('');
+    } else if (descLines.length === 1) {
+      lines.push(`  ${descLines[0]}`);
+      lines.push('');
+    } else {
+      lines.push(`  ${descLines[0]}`);
+      lines.push(`  ${descLines[1]}`);
     }
     const facts: string[] = [];
     if (selected.compatibility && selected.compatibility !== '-') facts.push(`MC ${trunc(selected.compatibility, 28)}`);
@@ -389,6 +392,8 @@ export function renderBrowserFrame(
     facts.push(`devstand.com${selected.href}`);
     lines.push(`  ${s.hex(PALETTE.muted)(trunc(facts.join(`  ${sym.dot}  `), width - 4))}`);
   } else {
+    lines.push('');
+    lines.push('');
     lines.push('');
   }
 
