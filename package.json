@@ -1,6 +1,6 @@
 {
   "name": "devstand-cli",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Command-line client for your Devstand buyer library",
   "type": "module",
   "bin": {
