@@ -61,6 +61,10 @@ describe('endpoint configuration', () => {
     expect(() => resolveConfig({ apiUrl: 'http://api.example.com/v1', clientId: 'ds_test' })).toThrow('must use https');
     expect(resolveConfig({ apiUrl: 'http://127.0.0.1:4000/v1', clientId: 'ds_test' }).apiUrl).toBe('http://127.0.0.1:4000/v1');
   });
+
+  test('uses the production OAuth client ID by default', () => {
+    expect(resolveConfig({}).clientId).toBe('ds_cli_8k4mN2pQ9vX3rL7w');
+  });
 });
 
 describe('argument parsing', () => {
@@ -236,6 +240,73 @@ describe('downloadProduct', () => {
       expect(await readFile(downloaded.path, 'utf8')).toBe('jar-bytes');
     } finally {
       await close(downloadServer);
+      await rm(outputRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('follows a 302 redirect without sending Authorization to the presigned target', async () => {
+    temporaryConfigRoot = await mkdtemp(join(tmpdir(), 'devstand-cli-download-config-'));
+    previousAppData = process.env.APPDATA;
+    previousXdgConfigHome = process.env.XDG_CONFIG_HOME;
+    process.env.APPDATA = temporaryConfigRoot;
+    process.env.XDG_CONFIG_HOME = temporaryConfigRoot;
+
+    const outputRoot = await mkdtemp(join(tmpdir(), 'devstand-cli-downloads-'));
+    const presignedPath = '/presigned/object.bin';
+    let presignedAuthorization: string | undefined;
+
+    const presignedServer = createServer((request, response) => {
+      if (request.url !== presignedPath) {
+        response.writeHead(404).end();
+        return;
+      }
+      presignedAuthorization = request.headers.authorization;
+      response.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-disposition': 'attachment; filename="from-b2.bin"',
+      });
+      response.end('presigned-bytes');
+    });
+    await listen(presignedServer);
+    const presignedPort = (presignedServer.address() as AddressInfo).port;
+
+    const downloadServer = createServer((request, response) => {
+      if (request.url !== '/app/library/10/download' || request.headers.authorization !== 'Bearer access-token') {
+        response.writeHead(404).end();
+        return;
+      }
+      response.writeHead(302, {
+        location: `http://127.0.0.1:${presignedPort}${presignedPath}`,
+      });
+      response.end();
+    });
+    await listen(downloadServer);
+    const port = (downloadServer.address() as AddressInfo).port;
+
+    try {
+      await mkdir(configDir(), { recursive: true, mode: 0o700 });
+      await writeFile(authFilePath(), JSON.stringify({
+        version: 1,
+        apiUrl: `http://127.0.0.1:${port}`,
+        authUrl: 'https://www.devstand.com/oauth/authorize',
+        clientId: 'ds_test_client',
+        scope: 'profile.read library.read library.download',
+        accessToken: 'access-token',
+        accessTokenExpiresAt: Date.now() + 60_000,
+        refreshToken: 'refresh-token',
+        refreshTokenExpiresAt: Date.now() + 60_000,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }));
+
+      const downloaded = await downloadProduct({ productId: 10, output: outputRoot });
+      expect(presignedAuthorization).toBeUndefined();
+      expect(downloaded.path).toBe(join(outputRoot, 'from-b2.bin'));
+      expect(downloaded.bytes).toBe(15);
+      expect(await readFile(downloaded.path, 'utf8')).toBe('presigned-bytes');
+    } finally {
+      await close(downloadServer);
+      await close(presignedServer);
       await rm(outputRoot, { recursive: true, force: true });
     }
   });

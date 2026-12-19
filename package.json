@@ -3,6 +3,26 @@
   "version": "0.1.2",
   "description": "Command-line client for your Devstand buyer library",
   "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ZeroToil/devstand-cli.git"
+  },
+  "homepage": "https://www.devstand.com",
+  "keywords": [
+    "devstand",
+    "cli",
+    "buyer",
+    "library",
+    "download",
+    "oauth"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "bin": {
     "devstand": "dist/cli.js"
   },

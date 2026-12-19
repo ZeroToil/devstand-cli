@@ -130,6 +130,60 @@ export function filenameFromContentDisposition(value: string | null): string | n
   return plain?.[1]?.trim() || null;
 }
 
+function isLoopbackHostname(hostname: string): boolean {
+  return (
+    hostname === 'localhost' ||
+    hostname === '::1' ||
+    hostname === '[::1]' ||
+    hostname.startsWith('127.')
+  );
+}
+
+export function validateDownloadRedirectUrl(location: string, baseUrl: string): string {
+  let url: URL;
+  try {
+    url = new URL(location, baseUrl);
+  } catch {
+    throw new CliError('The download redirect URL is invalid.');
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new CliError('The download redirect URL is invalid.');
+  }
+  if (url.protocol === 'http:' && !isLoopbackHostname(url.hostname)) {
+    throw new CliError('The download redirect URL is invalid.');
+  }
+  return url.toString();
+}
+
+async function fetchDownloadResponse(apiPath: string): Promise<Response> {
+  const auth = await getValidStoredAuth();
+  const requestUrl = `${auth.apiUrl}${apiPath}`;
+  const initial = await fetch(requestUrl, {
+    headers: { authorization: `Bearer ${auth.accessToken}` },
+    redirect: 'manual',
+  });
+
+  if (initial.status >= 300 && initial.status < 400) {
+    const location = initial.headers.get('location');
+    if (!location?.trim()) {
+      throw new CliError('The download endpoint returned a redirect without a target URL.');
+    }
+    const targetUrl = validateDownloadRedirectUrl(location, requestUrl);
+    const redirected = await fetch(targetUrl);
+    if (!redirected.ok) {
+      throw new CliError(await parseErrorMessage(redirected));
+    }
+    return redirected;
+  }
+
+  if (!initial.ok) {
+    if (initial.status === 401) throw new CliError('Your Devstand session was rejected. Run devstand login again.');
+    throw new CliError(await parseErrorMessage(initial));
+  }
+
+  return initial;
+}
+
 export function safeFilename(filename: string): string {
   const withoutUnsafeCharacters = filename.replace(/[\\/:*?"<>|]/g, '-');
   const withoutControlCharacters = [...withoutUnsafeCharacters]
@@ -176,11 +230,7 @@ export async function downloadProduct(input: {
   force?: boolean;
 }): Promise<DownloadedFile> {
   const query = input.releaseId ? `?release=${encodeURIComponent(input.releaseId)}` : '';
-  const { response } = await apiFetch(`/app/library/${input.productId}/download${query}`);
-  if (!response.ok) {
-    if (response.status === 401) throw new CliError('Your Devstand session was rejected. Run devstand login again.');
-    throw new CliError(await parseErrorMessage(response));
-  }
+  const response = await fetchDownloadResponse(`/app/library/${input.productId}/download${query}`);
 
   const filename = safeFilename(
     filenameFromContentDisposition(response.headers.get('content-disposition')) ?? `product-${input.productId}.bin`,

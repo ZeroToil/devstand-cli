@@ -1,72 +1,72 @@
 # devstand-cli
 
-Cross-platform command-line client for the Devstand buyer library. Sign in once in your browser, list products you own, inspect published releases, and download them from the terminal.
+Cross-platform command-line client for the Devstand buyer library. Sign in in your browser, list products you own, inspect published releases, and download them from the terminal.
 
-The CLI targets the production API by default:
+Homepage: [devstand.com](https://www.devstand.com)
 
-- API: `https://api.devstand.com/v1`
-- authorize page: `https://www.devstand.com/oauth/authorize`
+## Install
 
-## Requirements
-
-For development:
-
-- Bun 1.4 or newer
-
-For use as a standalone binary, no runtime is required after `bun build --compile`.
-
-## OAuth client registration
-
-The CLI is a public OAuth client. Before the first login, a Devstand admin must register it in the internal apps dashboard with:
-
-- client type: **public**
-- redirect URI: `http://127.0.0.1/callback`
-- scopes: `profile.read`, `library.read`, `library.download`
-
-Public clients have no client secret. Put the generated public client ID in `DEVSTAND_CLIENT_ID`, or pass it once with `--client-id` during login:
+Global install with npm (Node 20 or newer):
 
 ```sh
-devstand login --client-id ds_...
+npm install -g devstand-cli
 ```
 
-The redirect URI is registered without a port. The backend allows native loopback clients to use a random local callback port.
-
-## Commands
-
-Run `devstand` without arguments to open the interactive shell:
-
-```text
-devstand> library
-devstand> releases my-plugin
-devstand> download my-plugin
-devstand> exit
-```
-
-The same commands can also be executed directly:
-
-```text
-devstand login                 Sign in through your browser
-devstand logout                Revoke and remove local credentials
-devstand whoami                Show the signed-in profile
-devstand library               List products in your buyer library
-devstand releases <product>    List published releases for a product
-devstand download <product>    Download the latest or selected release
-devstand config                Show endpoint and credential configuration
-```
-
-Inside the interactive shell, omit the leading `devstand` command. Quotes can be used for values containing spaces; backslashes in Windows paths do not need escaping.
-
-`<product>` can be a numeric product ID, exact slug, or unique partial slug/title. Use `--json` for machine-readable output.
-
-Examples:
+Run without installing:
 
 ```sh
+npx devstand-cli --help
+```
+
+The `devstand` command is on your PATH after a global install.
+
+### Standalone binaries
+
+Prebuilt executables for Windows, Linux, and macOS are attached to [GitHub Releases](https://github.com/ZeroToil/devstand-cli/releases). Download the archive for your platform, verify `SHA256SUMS.txt`, and run the binary directly (no Node runtime required).
+
+## Quickstart
+
+```sh
+devstand login
+devstand whoami
 devstand library
 devstand releases my-plugin
-devstand download my-plugin
+devstand download my-plugin --output downloads/
+```
+
+Run `devstand` with no arguments to open the interactive shell (`help`, `exit`).
+
+`<product>` can be a numeric product ID, exact slug, or unique partial slug or title. Use `--json` for machine-readable output.
+
+```sh
 devstand download my-plugin --release 1.4.2 --output downloads/
 devstand download 42 --release 018f... --output plugin.jar --force
 ```
+
+## Commands
+
+| Command | Description |
+| --- | --- |
+| `login` | Sign in through your browser |
+| `logout` | Revoke and remove local credentials |
+| `whoami` | Show the signed-in profile |
+| `library` | List products in your buyer library |
+| `releases <product>` | List published releases for a product |
+| `download <product>` | Download the latest or selected release |
+| `config` | Show endpoint and credential configuration |
+| `help` | Show help |
+| `version` | Show CLI version |
+
+Download options: `--release`, `--output` / `-o`, `--force` / `-f`.
+
+Login options: `--no-open`, `--client-id`, `--api-url`, `--auth-url`.
+
+Production defaults:
+
+- API: `https://api.devstand.com/v1`
+- Authorize: `https://www.devstand.com/oauth/authorize`
+
+The published CLI uses the public Devstand native OAuth client. Override the client ID with `--client-id` or `DEVSTAND_CLIENT_ID` if you run a custom OAuth app.
 
 ## Authentication storage
 
@@ -76,20 +76,18 @@ OAuth uses authorization code flow with PKCE. Tokens are stored in `auth.json` u
 - macOS: `~/Library/Application Support/devstand-cli/auth.json`
 - Linux: `$XDG_CONFIG_HOME/devstand-cli/auth.json` or `~/.config/devstand-cli/auth.json`
 
-The file is written with user-only permissions where the platform supports them. Refresh tokens rotate on every refresh; the CLI stores the replacement before using it. `devstand logout` attempts to revoke the refresh token and always removes local credentials.
-
-Endpoint and client ID values captured at login are stored with the credentials. Later API commands use the stored API origin rather than silently sending tokens to a different origin.
+The config directory and credential file use restrictive permissions where the platform supports them. `devstand logout` attempts to revoke the refresh token and always removes local credentials.
 
 ## Configuration
 
-Environment variables:
+| Variable | Purpose |
+| --- | --- |
+| `DEVSTAND_CLIENT_ID` | Override the public OAuth client ID |
+| `DEVSTAND_API_URL` | API base URL (login and stored with credentials) |
+| `DEVSTAND_AUTH_URL` | Marketplace authorize URL for login |
+| `DEVSTAND_DEBUG=1` | Print stack traces for unexpected errors |
 
-- `DEVSTAND_CLIENT_ID` - public OAuth client ID
-- `DEVSTAND_API_URL` - API base URL for login
-- `DEVSTAND_AUTH_URL` - marketplace authorize URL for login
-- `DEVSTAND_DEBUG=1` - print stack traces for unexpected errors
-
-Local marketplace development example:
+Local development example:
 
 ```sh
 devstand login \
@@ -100,28 +98,27 @@ devstand login \
 
 ## Development
 
+Requires [Bun](https://bun.sh) 1.4 or newer.
+
 ```sh
 bun install
 bun run dev -- --help
 bun run typecheck
 bun test
-```
-
-Build a Node-compatible bundle:
-
-```sh
 bun run build
-node dist/cli.js --help
+node dist/cli.js --version
 ```
 
 Build standalone executables:
 
 ```sh
-bun run build:windows      # dist/devstand-windows-x64.exe
-bun run build:linux        # dist/devstand-linux-x64
-bun run build:linux:arm64  # dist/devstand-linux-arm64
-bun run build:macos        # dist/devstand-darwin-arm64
-bun run build:macos:x64    # dist/devstand-darwin-x64
+bun run build:windows
+bun run build:linux
+bun run build:linux:arm64
+bun run build:macos
+bun run build:macos:x64
 ```
 
-`bun run build:exe` builds for the current host target as `dist/devstand`.
+## License
+
+MIT. See [LICENSE](LICENSE).
