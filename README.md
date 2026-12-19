@@ -34,7 +34,9 @@ devstand releases my-plugin
 devstand download my-plugin --output downloads/
 ```
 
-Run `devstand` with no arguments to open the interactive shell (`help`, `exit`).
+Run `devstand` with no arguments in an interactive terminal to open the arrow-key menu (powered by `@clack/prompts`), browse your library with searchable product/release pickers, and download files with a live gradient progress bar. Run `devstand shell` (or select **Command shell** from the menu) for the classic `devstand>` REPL, where `menu` returns to the interactive menu and `exit` quits.
+
+Styled tables, rounded cards, spinners, and colors automatically turn off when `--json` is passed, `NO_COLOR` is set, `CI` is enabled, or stdout/stderr is piped.
 
 `<product>` can be a numeric product ID, exact slug, or unique partial slug or title. Use `--json` for machine-readable output.
 
@@ -52,18 +54,28 @@ devstand download 42 --release 018f... --output plugin.jar --force
 | `whoami` | Show the signed-in profile |
 | `library` | List products in your buyer library |
 | `releases <product>` | List published releases for a product |
-| `download <product>` | Download the latest or selected release |
+| `download <product>` | Download the latest or selected release (auto-claims free products) |
+| `claim <product>` | Add a free product to your buyer library |
+| `browse` | Browse published products across Devstand |
+| `search <query>` | Search products across the Devstand marketplace |
 | `config` | Show endpoint and credential configuration |
+| `shell` | Open the interactive command shell |
 | `help` | Show help |
 | `version` | Show CLI version |
 
 Download options: `--release`, `--output` / `-o`, `--force` / `-f`.
 
+Browse options: `--type <slug>`, `--sort <newest|rating|price-asc|price-desc|name>`, `--free`, `--paid`, `--page <n>`, `--limit <count>` (works without signing in).
+
+In the interactive menu, **Marketplace → Browse catalog** opens a live paginated browser with arrow-key navigation (`↑`/`↓`), mouse click support, page flipping (`←`/`→`), live search (`/`), type tabs (`t` / `Tab`), price filter (`f`), sort cycling (`s`), claim (`g`), claim & download (`d`) for free products, copy slug (`c`), quick open on `devstand.com` (`o` / `Enter`), and `?` for all shortcuts.
+
+Search works without signing in as well: `devstand search xeno`.
+
 Login options: `--no-open`, `--client-id`, `--api-url`, `--auth-url`.
 
 Production defaults:
 
-- API: `https://api.devstand.com/v1`
+- API: `https://www.devstand.com/v1`
 - Authorize: `https://www.devstand.com/oauth/authorize`
 
 The published CLI uses the public Devstand native OAuth client. Override the client ID with `--client-id` or `DEVSTAND_CLIENT_ID` if you run a custom OAuth app.

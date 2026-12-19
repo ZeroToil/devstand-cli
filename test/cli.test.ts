@@ -13,12 +13,18 @@ import {
   type CliConfig,
 } from '../src/auth';
 import {
+  claimProduct,
   downloadProduct,
   filenameFromContentDisposition,
+  parseContentLength,
+  productIdFromIconUrl,
   resolveDownloadPath,
   resolveLibraryItem,
+  resolveProductIdFromListing,
   resolveRelease,
   safeFilename,
+  type CatalogueListing,
+  type DownloadProgress,
   type LibraryItem,
   type Release,
 } from '../src/api';
@@ -62,8 +68,11 @@ describe('endpoint configuration', () => {
     expect(resolveConfig({ apiUrl: 'http://127.0.0.1:4000/v1', clientId: 'ds_test' }).apiUrl).toBe('http://127.0.0.1:4000/v1');
   });
 
-  test('uses the production OAuth client ID by default', () => {
-    expect(resolveConfig({}).clientId).toBe('ds_cli_8k4mN2pQ9vX3rL7w');
+  test('uses the production endpoints and OAuth client ID by default', () => {
+    const config = resolveConfig({});
+    expect(config.apiUrl).toBe('https://www.devstand.com/v1');
+    expect(config.authUrl).toBe('https://www.devstand.com/oauth/authorize');
+    expect(config.clientId).toBe('ds_cli_8k4mN2pQ9vX3rL7w');
   });
 });
 
@@ -80,6 +89,24 @@ describe('argument parsing', () => {
     const parsed = parseArgs(['download', 'plugin', '-o', 'out.jar', '-f']);
     expect(parsed.flags.output).toBe('out.jar');
     expect(parsed.flags.force).toBe(true);
+  });
+
+  test('parses browse and search flags', () => {
+    expect(parseArgs(['browse', '--type', 'plugin', '--limit', '10', '--json'])).toEqual({
+      command: 'browse',
+      positional: [],
+      flags: { type: 'plugin', limit: '10', json: true },
+    });
+    expect(parseArgs(['search', 'xeno', 'levels'])).toEqual({
+      command: 'search',
+      positional: ['xeno', 'levels'],
+      flags: {},
+    });
+    expect(parseArgs(['claim', 'easyplacefix', '--json'])).toEqual({
+      command: 'claim',
+      positional: ['easyplacefix'],
+      flags: { json: true },
+    });
   });
 
   test('rejects unknown flags', () => {
@@ -180,24 +207,19 @@ describe('download paths', () => {
 
 describe('downloadProduct', () => {
   let temporaryConfigRoot: string | null = null;
-  let previousAppData: string | undefined;
-  let previousXdgConfigHome: string | undefined;
+  let previousConfigDir: string | undefined;
 
   afterEach(async () => {
-    if (previousAppData === undefined) delete process.env.APPDATA;
-    else process.env.APPDATA = previousAppData;
-    if (previousXdgConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
-    else process.env.XDG_CONFIG_HOME = previousXdgConfigHome;
+    if (previousConfigDir === undefined) delete process.env.DEVSTAND_CONFIG_DIR;
+    else process.env.DEVSTAND_CONFIG_DIR = previousConfigDir;
     if (temporaryConfigRoot) await rm(temporaryConfigRoot, { recursive: true, force: true });
     temporaryConfigRoot = null;
   });
 
   test('streams a release file and refuses to overwrite without --force', async () => {
     temporaryConfigRoot = await mkdtemp(join(tmpdir(), 'devstand-cli-download-config-'));
-    previousAppData = process.env.APPDATA;
-    previousXdgConfigHome = process.env.XDG_CONFIG_HOME;
-    process.env.APPDATA = temporaryConfigRoot;
-    process.env.XDG_CONFIG_HOME = temporaryConfigRoot;
+    previousConfigDir = process.env.DEVSTAND_CONFIG_DIR;
+    process.env.DEVSTAND_CONFIG_DIR = temporaryConfigRoot;
 
     const outputRoot = await mkdtemp(join(tmpdir(), 'devstand-cli-downloads-'));
     const downloadServer = createServer((request, response) => {
@@ -208,6 +230,7 @@ describe('downloadProduct', () => {
       response.writeHead(200, {
         'content-type': 'application/java-archive',
         'content-disposition': 'attachment; filename="plugin.jar"',
+        'content-length': '9',
       });
       response.end('jar-bytes');
     });
@@ -230,9 +253,21 @@ describe('downloadProduct', () => {
         updatedAt: Date.now(),
       }));
 
-      const downloaded = await downloadProduct({ productId: 10, output: outputRoot });
+      const progressEvents: DownloadProgress[] = [];
+      const downloaded = await downloadProduct({
+        productId: 10,
+        output: outputRoot,
+        onProgress: (event) => progressEvents.push(event),
+      });
       expect(downloaded.path).toBe(join(outputRoot, 'plugin.jar'));
       expect(downloaded.bytes).toBe(9);
+      expect(downloaded.elapsedMs).toBeGreaterThanOrEqual(0);
+      expect(progressEvents.length).toBeGreaterThanOrEqual(2);
+      expect(progressEvents[0]?.downloadedBytes).toBe(0);
+      expect(progressEvents[0]?.totalBytes).toBe(9);
+      expect(progressEvents[progressEvents.length - 1]?.downloadedBytes).toBe(9);
+      expect(parseContentLength('9')).toBe(9);
+      expect(parseContentLength('invalid')).toBeNull();
       expect(await readFile(downloaded.path, 'utf8')).toBe('jar-bytes');
       expect((await readdir(outputRoot)).filter((name) => name.includes('.part-'))).toEqual([]);
 
@@ -246,10 +281,8 @@ describe('downloadProduct', () => {
 
   test('follows a 302 redirect without sending Authorization to the presigned target', async () => {
     temporaryConfigRoot = await mkdtemp(join(tmpdir(), 'devstand-cli-download-config-'));
-    previousAppData = process.env.APPDATA;
-    previousXdgConfigHome = process.env.XDG_CONFIG_HOME;
-    process.env.APPDATA = temporaryConfigRoot;
-    process.env.XDG_CONFIG_HOME = temporaryConfigRoot;
+    previousConfigDir = process.env.DEVSTAND_CONFIG_DIR;
+    process.env.DEVSTAND_CONFIG_DIR = temporaryConfigRoot;
 
     const outputRoot = await mkdtemp(join(tmpdir(), 'devstand-cli-downloads-'));
     const presignedPath = '/presigned/object.bin';
@@ -314,24 +347,19 @@ describe('downloadProduct', () => {
 
 describe('OAuth loopback login and refresh rotation', () => {
   let temporaryConfigRoot: string | null = null;
-  let previousAppData: string | undefined;
-  let previousXdgConfigHome: string | undefined;
+  let previousConfigDir: string | undefined;
 
   afterEach(async () => {
-    if (previousAppData === undefined) delete process.env.APPDATA;
-    else process.env.APPDATA = previousAppData;
-    if (previousXdgConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
-    else process.env.XDG_CONFIG_HOME = previousXdgConfigHome;
+    if (previousConfigDir === undefined) delete process.env.DEVSTAND_CONFIG_DIR;
+    else process.env.DEVSTAND_CONFIG_DIR = previousConfigDir;
     if (temporaryConfigRoot) await rm(temporaryConfigRoot, { recursive: true, force: true });
     temporaryConfigRoot = null;
   });
 
   test('stores login tokens and rotates the refresh token', async () => {
     temporaryConfigRoot = await mkdtemp(join(tmpdir(), 'devstand-cli-auth-'));
-    previousAppData = process.env.APPDATA;
-    previousXdgConfigHome = process.env.XDG_CONFIG_HOME;
-    process.env.APPDATA = temporaryConfigRoot;
-    process.env.XDG_CONFIG_HOME = temporaryConfigRoot;
+    previousConfigDir = process.env.DEVSTAND_CONFIG_DIR;
+    process.env.DEVSTAND_CONFIG_DIR = temporaryConfigRoot;
 
     const tokenRequests: URLSearchParams[] = [];
     const tokenServer = createServer((request, response) => {
@@ -399,6 +427,104 @@ describe('OAuth loopback login and refresh rotation', () => {
       expect(tokenRequests[1]?.get('refresh_token')).toBe('refresh-1');
     } finally {
       await close(tokenServer);
+    }
+  });
+});
+
+describe('free product claim', () => {
+  let temporaryConfigRoot: string | null = null;
+  let previousConfigDir: string | undefined;
+
+  afterEach(async () => {
+    if (previousConfigDir === undefined) delete process.env.DEVSTAND_CONFIG_DIR;
+    else process.env.DEVSTAND_CONFIG_DIR = previousConfigDir;
+    if (temporaryConfigRoot) await rm(temporaryConfigRoot, { recursive: true, force: true });
+    temporaryConfigRoot = null;
+  });
+
+  test('resolves productId from direct field or iconUrl before searching', async () => {
+    expect(productIdFromIconUrl('/cdn/108/icon.webp?v=123')).toBe(108);
+    expect(productIdFromIconUrl('/images/default.png')).toBeNull();
+
+    const baseListing: CatalogueListing = {
+      href: '/easyplacefix',
+      productType: { slug: 'mod', name: 'Mod' },
+      title: 'EasyPlaceFix',
+      author: 'Dev',
+      authorHref: '',
+      authorVerified: false,
+      tags: [],
+      categories: [],
+      platforms: '-',
+      compatibility: '-',
+      release: 'Available',
+      price: 'Free',
+      priceCents: null,
+      isFree: true,
+      description: null,
+      sortDate: null,
+      reviewCount: 0,
+      averageRating: null,
+    };
+
+    expect(await resolveProductIdFromListing({ ...baseListing, productId: 42 })).toBe(42);
+    expect(await resolveProductIdFromListing({ ...baseListing, iconUrl: '/cdn/108/x.webp' })).toBe(108);
+  });
+
+  test('calls POST /app/library/:id/claim and surfaces alreadyOwned and API errors', async () => {
+    temporaryConfigRoot = await mkdtemp(join(tmpdir(), 'devstand-cli-claim-'));
+    previousConfigDir = process.env.DEVSTAND_CONFIG_DIR;
+    process.env.DEVSTAND_CONFIG_DIR = temporaryConfigRoot;
+
+    const server = createServer((request, response) => {
+      if (request.method !== 'POST' || request.headers.authorization !== 'Bearer access-token') {
+        response.writeHead(401, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      if (request.url === '/app/library/10/claim') {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ ok: true, alreadyOwned: false }));
+        return;
+      }
+      if (request.url === '/app/library/11/claim') {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ ok: true, alreadyOwned: true }));
+        return;
+      }
+      if (request.url === '/app/library/12/claim') {
+        response.writeHead(400, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: 'Product is not free' }));
+        return;
+      }
+      response.writeHead(404, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: 'Product not found' }));
+    });
+    await listen(server);
+    const port = (server.address() as AddressInfo).port;
+
+    try {
+      await mkdir(configDir(), { recursive: true });
+      await writeFile(authFilePath(), JSON.stringify({
+        version: 1,
+        apiUrl: `http://127.0.0.1:${port}`,
+        authUrl: 'https://www.devstand.com/oauth/authorize',
+        clientId: 'ds_test_client',
+        scope: 'profile.read library.read library.download',
+        accessToken: 'access-token',
+        accessTokenExpiresAt: Date.now() + 60_000,
+        refreshToken: 'refresh-token',
+        refreshTokenExpiresAt: Date.now() + 60_000,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }));
+
+      expect(await claimProduct(10)).toEqual({ ok: true, alreadyOwned: false });
+      expect(await claimProduct(11)).toEqual({ ok: true, alreadyOwned: true });
+      await expect(claimProduct(12)).rejects.toThrow('Product is not free');
+      await expect(claimProduct(99)).rejects.toThrow('Product not found');
+    } finally {
+      await close(server);
     }
   });
 });
