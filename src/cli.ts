@@ -5,6 +5,8 @@ import { resolve as resolvePath } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import {
   CliError,
+  DEFAULT_API_URL,
+  DEFAULT_AUTH_URL,
   DEFAULT_CLIENT_ID,
   authFilePath,
   endpointOverrides,
@@ -15,15 +17,48 @@ import {
 } from './auth';
 import {
   downloadProduct,
+  getCatalogue,
   getLibrary,
   getProfile,
   getReleases,
   resolveLibraryItem,
   resolveRelease,
+  searchMarketplace,
   type LibraryItem,
   type Release,
 } from './api';
+import { loadSettings, settingsFilePath } from './settings';
+import {
+  PALETTE,
+  clearScreen,
+  createDownloadReporter,
+  createSpinner,
+  formatBytes,
+  formatDate,
+  isInteractiveTerminal,
+  isRichOutput,
+  renderBanner,
+  renderCard,
+  renderCatalogueView,
+  renderConfigCard,
+  renderDownloadCompleteCard,
+  renderErrorCard,
+  renderHelpScreen,
+  renderLibraryView,
+  renderProfileCard,
+  renderReleasesView,
+  renderSearchView,
+  setColorModePreference,
+  style,
+  supportsColor,
+  symbols,
+  withSpinner,
+} from './ui';
+import { filterAndSortListings, paginateListings, type PriceFilter, type SortMode } from './browser';
+import { runInteractiveMenu } from './interactive';
 import packageJson from '../package.json';
+
+export { formatBytes };
 
 const VERSION = packageJson.version;
 
@@ -33,8 +68,8 @@ type ParsedArgs = {
   flags: Record<string, string | boolean>;
 };
 
-const VALUE_FLAGS = new Set(['api-url', 'auth-url', 'client-id', 'release', 'output']);
-const BOOLEAN_FLAGS = new Set(['force', 'help', 'json', 'no-open', 'version']);
+const VALUE_FLAGS = new Set(['api-url', 'auth-url', 'client-id', 'limit', 'output', 'page', 'release', 'sort', 'type']);
+const BOOLEAN_FLAGS = new Set(['force', 'free', 'help', 'json', 'no-open', 'paid', 'version']);
 const FLAG_ALIASES: Record<string, string> = {
   '-f': 'force',
   '-h': 'help',
@@ -129,9 +164,20 @@ export function tokenizeShellLine(line: string): string[] {
   return tokens;
 }
 
-function printCommandError(error: unknown): void {
+function errorHint(message: string): string | undefined {
+  if (/unknown command/i.test(message)) return 'Run devstand help to see available commands.';
+  if (/not signed in|session/i.test(message)) return 'Run devstand login to authenticate in your browser.';
+  if (/no library product matches/i.test(message)) return 'Run devstand library to see owned products.';
+  return undefined;
+}
+
+function printCommandError(error: unknown, json = false): void {
   const message = error instanceof Error ? error.message : String(error);
-  console.error(`error: ${message}`);
+  if (json || !isRichOutput(process.stderr)) {
+    console.error(`error: ${message}`);
+  } else {
+    console.error(renderErrorCard(message, errorHint(message)));
+  }
   if (process.env.DEVSTAND_DEBUG && error instanceof Error && error.stack) {
     console.error(error.stack);
   }
@@ -139,28 +185,66 @@ function printCommandError(error: unknown): void {
 
 function interactiveCompleter(line: string): [string[], string] {
   if (line.includes(' ')) return [[], line];
-  const commands = ['login', 'logout', 'whoami', 'library', 'releases', 'download', 'config', 'help', 'version', 'exit', 'quit'];
+  const commands = [
+    'login',
+    'logout',
+    'whoami',
+    'library',
+    'releases',
+    'download',
+    'browse',
+    'search',
+    'config',
+    'clear',
+    'help',
+    'version',
+    'menu',
+    'exit',
+    'quit',
+  ];
   const hits = commands.filter((command) => command.startsWith(line));
   return [hits.length > 0 ? hits : commands, line];
 }
 
-async function runInteractiveShell(): Promise<void> {
-  console.log(`Devstand CLI ${VERSION}`);
-  console.log('Type `help` for commands, `exit` to quit.');
+async function runInteractiveShell(options: { canReturnToMenu?: boolean } = {}): Promise<'exit' | 'menu'> {
+  const s = style();
+  const sym = symbols();
+  const rich = isRichOutput(process.stdout);
+
+  if (rich) {
+    console.log();
+    console.log(renderBanner(VERSION, { subtitle: 'command shell' }));
+    console.log(
+      s.hex(PALETTE.muted)(
+        options.canReturnToMenu
+          ? `Type ${s.hex(PALETTE.amber)('help')} for commands, ${s.hex(PALETTE.amber)('menu')} for interactive menu, or ${s.hex(PALETTE.amber)('exit')} to quit.`
+          : `Type ${s.hex(PALETTE.amber)('help')} for commands or ${s.hex(PALETTE.amber)('exit')} to quit.`,
+      ),
+    );
+    console.log();
+  } else {
+    console.log(`Devstand CLI ${VERSION}`);
+    console.log('Type `help` for commands, `exit` to quit.');
+  }
+
+  const promptText = supportsColor(process.stdout)
+    ? `${s.hex(PALETTE.flame).bold('devstand')}${s.hex(PALETTE.amber)('›')} `
+    : 'devstand> ';
 
   const readline = createInterface({
     input: process.stdin,
     output: process.stdout,
     terminal: process.stdin.isTTY === true,
-    prompt: 'devstand> ',
+    prompt: promptText,
     completer: interactiveCompleter,
   });
 
   readline.on('SIGINT', () => {
-    console.log('\nUse `exit` or press Ctrl+D to quit.');
+    console.log(`\n${rich ? s.hex(PALETTE.muted)('Use `exit` or press Ctrl+D to quit.') : 'Use `exit` or press Ctrl+D to quit.'}`);
     readline.prompt();
   });
 
+  let outcome: 'exit' | 'menu' = 'exit';
   readline.prompt();
   for await (const line of readline) {
     let tokens: string[];
@@ -178,15 +262,45 @@ async function runInteractiveShell(): Promise<void> {
       continue;
     }
     if (command === 'exit' || command === 'quit') break;
+    if (command === 'clear') {
+      clearScreen();
+      readline.prompt();
+      continue;
+    }
+    if (command === 'menu') {
+      if (options.canReturnToMenu || isInteractiveTerminal()) {
+        outcome = 'menu';
+        break;
+      }
+      console.log(rich ? `${sym.info} Interactive menu requires a TTY.` : 'Interactive menu requires a TTY.');
+      readline.prompt();
+      continue;
+    }
 
     try {
-      await dispatch(parseArgs(tokens));
+      const parsed = parseArgs(tokens);
+      await dispatch(parsed);
     } catch (error) {
       printCommandError(error);
     }
     readline.prompt();
   }
   readline.close();
+  return outcome;
+}
+
+async function runInteractiveHome(): Promise<void> {
+  if (!isInteractiveTerminal()) {
+    await runInteractiveShell({ canReturnToMenu: false });
+    return;
+  }
+
+  while (true) {
+    const exitReason = await runInteractiveMenu(VERSION);
+    if (exitReason === 'exit') return;
+    const shellExit = await runInteractiveShell({ canReturnToMenu: true });
+    if (shellExit === 'exit') return;
+  }
 }
 
 function hasFlag(flags: Record<string, string | boolean>, key: string): boolean {
@@ -202,23 +316,6 @@ function printJson(value: unknown): void {
   console.log(JSON.stringify(value, null, 2));
 }
 
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return '-';
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ['KiB', 'MiB', 'GiB'];
-  let value = bytes;
-  let unit = -1;
-  do {
-    value /= 1024;
-    unit += 1;
-  } while (value >= 1024 && unit < units.length - 1);
-  return `${value >= 100 ? value.toFixed(0) : value >= 10 ? value.toFixed(1) : value.toFixed(2)} ${units[unit]}`;
-}
-
-function formatDate(value: string | null): string {
-  return value ? value.slice(0, 10) : '-';
-}
-
 export function renderTable(headers: string[], rows: string[][]): string {
   const widths = headers.map((header, column) =>
     Math.max(header.length, ...rows.map((row) => row[column]?.length ?? 0)),
@@ -229,6 +326,10 @@ export function renderTable(headers: string[], rows: string[][]): string {
 }
 
 function printLibrary(items: LibraryItem[]): void {
+  if (isRichOutput(process.stdout)) {
+    console.log(renderLibraryView(items));
+    return;
+  }
   if (items.length === 0) {
     console.log('Your Devstand library is empty.');
     return;
@@ -249,7 +350,12 @@ function printLibrary(items: LibraryItem[]): void {
   );
 }
 
-function printReleases(releases: Release[]): void {
+function printReleases(item: LibraryItem, releases: Release[]): void {
+  if (isRichOutput(process.stdout)) {
+    console.log(renderReleasesView(item, releases));
+    return;
+  }
+  console.log(`${item.title} (${item.slug})`);
   if (releases.length === 0) {
     console.log('No published downloadable releases were found.');
     return;
@@ -269,65 +375,60 @@ function printReleases(releases: Release[]): void {
   );
 }
 
-function helpText(): string {
-  return `Devstand CLI ${VERSION}
-
-Usage:
-  devstand <command> [options]
-
-Commands:
-  login                 Sign in through your browser
-  logout                Revoke and remove local credentials
-  whoami                Show the signed-in profile
-  library               List products in your buyer library
-  releases <product>    List published releases for a product
-  download <product>    Download the latest or selected release
-  config                Show CLI endpoint and credential configuration
-  help                  Show this help
-  version               Show the CLI version
-
-Product can be a numeric product ID, exact slug, or unique partial slug/title.
-
-Download options:
-  --release <id|version>  Download a specific release
-  --output, -o <path>     Output file or directory
-  --force, -f             Overwrite an existing file
-
-Login options:
-  --client-id <id>        Public OAuth client ID override (or DEVSTAND_CLIENT_ID)
-  --api-url <url>         API base URL for login (default: https://api.devstand.com/v1)
-  --auth-url <url>        Authorize URL for login (default: https://www.devstand.com/oauth/authorize)
-  --no-open               Print the sign-in URL instead of opening a browser
-
-After login, API commands use the API origin stored with the credentials.
-
-Other options:
-  --json                  Print machine-readable JSON
-  --help, -h              Show help
-  --version               Show version
-
-Local API example:
-  devstand login --api-url http://localhost:4000/v1 --auth-url http://localhost:3000/oauth/authorize --client-id <id>
-`;
-}
-
 async function commandLogin(parsed: ParsedArgs): Promise<void> {
   if (parsed.positional.length > 0) throw new CliError('login does not accept positional arguments.');
+  const json = hasFlag(parsed.flags, 'json');
   const overrides = endpointOverrides(parsed.flags);
   const stored = await loadStoredAuth();
   const config = resolveConfig(overrides, stored);
+  const s = style();
+  const sym = symbols();
+  const rich = !json && isRichOutput(process.stdout);
 
-  console.log('Starting Devstand sign-in...');
-  const auth = await loginWithBrowser(config, {
-    noOpen: hasFlag(parsed.flags, 'no-open'),
-    onAuthorizationUrl(url, opened) {
-      if (opened) console.log('Opened the sign-in page in your browser.');
-      console.log(`If the page does not open, visit:\n${url}`);
-      console.log('Waiting for authorization...');
-    },
-  });
+  if (!json) {
+    if (rich) {
+      console.log();
+      console.log(renderBanner(VERSION, { subtitle: 'browser sign-in' }));
+      console.log();
+    } else {
+      console.log('Starting Devstand sign-in...');
+    }
+  }
 
-  if (hasFlag(parsed.flags, 'json')) {
+  let auth;
+  let waitingSpinner: { stop: () => void } | null = null;
+  try {
+    auth = await loginWithBrowser(config, {
+      noOpen: hasFlag(parsed.flags, 'no-open'),
+      onAuthorizationUrl(url, opened) {
+        if (json) return;
+        if (rich) {
+          if (opened) {
+            console.log(`${s.hex(PALETTE.success)(sym.success)} Opened the sign-in page in your browser.`);
+          }
+          console.log(
+            renderCard(s.hex(PALETTE.amber)(url), {
+              title: 'If the page does not open, visit',
+              tone: 'flame',
+            }),
+          );
+          if (isRichOutput(process.stderr)) {
+            waitingSpinner = createSpinner('Waiting for authorization in browser...');
+          } else {
+            console.log('Waiting for authorization...');
+          }
+        } else {
+          if (opened) console.log('Opened the sign-in page in your browser.');
+          console.log(`If the page does not open, visit:\n${url}`);
+          console.log('Waiting for authorization...');
+        }
+      },
+    });
+  } finally {
+    if (waitingSpinner) (waitingSpinner as { stop: () => void }).stop();
+  }
+
+  if (json) {
     printJson({
       signedIn: true,
       apiUrl: auth.apiUrl,
@@ -340,17 +441,52 @@ async function commandLogin(parsed: ParsedArgs): Promise<void> {
 
   try {
     const profile = await getProfile();
-    console.log(`Signed in as ${profile.name} <${profile.email}>.`);
+    if (rich) console.log(renderProfileCard(profile));
+    else console.log(`Signed in as ${profile.name} <${profile.email}>.`);
   } catch {
-    console.log('Signed in. Run devstand whoami to verify the profile.');
+    if (rich) {
+      console.log(
+        renderCard(`${s.hex(PALETTE.success)(sym.success)} Signed in. Run ${s.hex(PALETTE.amber)('devstand whoami')} to verify your profile.`, {
+          title: 'Authenticated',
+          tone: 'success',
+        }),
+      );
+    } else {
+      console.log('Signed in. Run devstand whoami to verify the profile.');
+    }
   }
 }
 
 async function commandLogout(parsed: ParsedArgs): Promise<void> {
   if (parsed.positional.length > 0) throw new CliError('logout does not accept positional arguments.');
-  const result = await logoutStoredAuth();
-  if (hasFlag(parsed.flags, 'json')) {
+  const json = hasFlag(parsed.flags, 'json');
+  const result = await withSpinner('Signing out...', () => logoutStoredAuth(), {
+    silent: json,
+    clearOnSuccess: true,
+  });
+  if (json) {
     printJson({ signedOut: true, revoked: result.revoked });
+    return;
+  }
+
+  const s = style();
+  const sym = symbols();
+  if (isRichOutput(process.stdout)) {
+    if (result.revoked) {
+      console.log(
+        renderCard(`${s.hex(PALETTE.success)(sym.success)} Signed out and revoked the refresh token.`, {
+          title: 'Signed out',
+          tone: 'success',
+        }),
+      );
+    } else {
+      console.log(
+        renderCard(`${s.hex(PALETTE.amber)(sym.warning)} Removed local credentials. Remote revocation was not confirmed.`, {
+          title: 'Signed out',
+          tone: 'amber',
+        }),
+      );
+    }
   } else if (result.revoked) {
     console.log('Signed out and revoked the refresh token.');
   } else {
@@ -360,9 +496,17 @@ async function commandLogout(parsed: ParsedArgs): Promise<void> {
 
 async function commandWhoami(parsed: ParsedArgs): Promise<void> {
   if (parsed.positional.length > 0) throw new CliError('whoami does not accept positional arguments.');
-  const profile = await getProfile();
-  if (hasFlag(parsed.flags, 'json')) {
+  const json = hasFlag(parsed.flags, 'json');
+  const profile = await withSpinner('Fetching profile...', () => getProfile(), {
+    silent: json,
+    clearOnSuccess: true,
+  });
+  if (json) {
     printJson(profile);
+    return;
+  }
+  if (isRichOutput(process.stdout)) {
+    console.log(renderProfileCard(profile));
     return;
   }
   console.log(renderTable(['ID', 'NAME', 'EMAIL'], [[profile.id, profile.name, profile.email]]));
@@ -370,49 +514,68 @@ async function commandWhoami(parsed: ParsedArgs): Promise<void> {
 
 async function commandLibrary(parsed: ParsedArgs): Promise<void> {
   if (parsed.positional.length > 0) throw new CliError('library does not accept positional arguments.');
-  const items = await getLibrary();
-  if (hasFlag(parsed.flags, 'json')) printJson({ items });
+  const json = hasFlag(parsed.flags, 'json');
+  const items = await withSpinner('Loading your Devstand library...', () => getLibrary(), {
+    silent: json,
+    clearOnSuccess: true,
+  });
+  if (json) printJson({ items });
   else printLibrary(items);
 }
 
-async function requireProduct(argument: string | undefined): Promise<LibraryItem> {
+async function requireProduct(argument: string | undefined, silent: boolean): Promise<LibraryItem> {
   if (!argument) throw new CliError('Missing product. Pass a product ID or slug.');
-  const items = await getLibrary();
+  const items = await withSpinner('Resolving product...', () => getLibrary(), {
+    silent,
+    clearOnSuccess: true,
+  });
   return resolveLibraryItem(items, argument);
 }
 
 async function commandReleases(parsed: ParsedArgs): Promise<void> {
   if (parsed.positional.length > 1) throw new CliError('releases accepts one product argument.');
-  const item = await requireProduct(parsed.positional[0]);
-  const releases = await getReleases(item.productId);
-  if (hasFlag(parsed.flags, 'json')) printJson({ product: item, releases });
-  else {
-    console.log(`${item.title} (${item.slug})`);
-    printReleases(releases);
-  }
+  const json = hasFlag(parsed.flags, 'json');
+  const item = await requireProduct(parsed.positional[0], json);
+  const releases = await withSpinner(`Loading releases for ${item.title}...`, () => getReleases(item.productId), {
+    silent: json,
+    clearOnSuccess: true,
+  });
+  if (json) printJson({ product: item, releases });
+  else printReleases(item, releases);
 }
 
 async function commandDownload(parsed: ParsedArgs): Promise<void> {
   if (parsed.positional.length > 1) throw new CliError('download accepts one product argument.');
-  const item = await requireProduct(parsed.positional[0]);
+  const json = hasFlag(parsed.flags, 'json');
+  const item = await requireProduct(parsed.positional[0], json);
   const releaseQuery = stringFlag(parsed.flags, 'release');
   let releaseId: string | undefined;
   let selectedRelease: Release | null = null;
 
   if (releaseQuery) {
-    const releases = await getReleases(item.productId);
+    const releases = await withSpinner(`Finding release ${releaseQuery}...`, () => getReleases(item.productId), {
+      silent: json,
+      clearOnSuccess: true,
+    });
     selectedRelease = resolveRelease(releases, releaseQuery) ?? null;
     releaseId = selectedRelease?.id;
   }
 
-  const result = await downloadProduct({
-    productId: item.productId,
-    releaseId,
-    output: stringFlag(parsed.flags, 'output'),
-    force: hasFlag(parsed.flags, 'force'),
-  });
+  const reporter = createDownloadReporter({ label: item.slug, silent: json });
+  let result;
+  try {
+    result = await downloadProduct({
+      productId: item.productId,
+      releaseId,
+      output: stringFlag(parsed.flags, 'output'),
+      force: hasFlag(parsed.flags, 'force'),
+      onProgress: reporter.onProgress,
+    });
+  } finally {
+    reporter.stop();
+  }
 
-  if (hasFlag(parsed.flags, 'json')) {
+  if (json) {
     printJson({
       product: { id: item.productId, slug: item.slug, title: item.title },
       release: selectedRelease,
@@ -420,19 +583,167 @@ async function commandDownload(parsed: ParsedArgs): Promise<void> {
     });
     return;
   }
+  if (isRichOutput(process.stdout)) {
+    console.log(
+      renderDownloadCompleteCard({
+        filename: result.filename,
+        path: result.path,
+        bytes: result.bytes,
+        elapsedMs: result.elapsedMs,
+        releaseVersion: selectedRelease?.version ?? null,
+      }),
+    );
+    return;
+  }
   console.log(`Downloaded ${result.filename} (${formatBytes(result.bytes)})`);
   console.log(result.path);
+}
+
+const VALID_SORTS = new Set<SortMode>(['newest', 'rating', 'price-asc', 'price-desc', 'name']);
+
+async function commandBrowse(parsed: ParsedArgs): Promise<void> {
+  if (parsed.positional.length > 0) throw new CliError('browse does not accept positional arguments.');
+  const json = hasFlag(parsed.flags, 'json');
+  const typeFilter = stringFlag(parsed.flags, 'type');
+  const sortRaw = stringFlag(parsed.flags, 'sort') as SortMode | undefined;
+  if (sortRaw && !VALID_SORTS.has(sortRaw)) {
+    throw new CliError(`Invalid --sort value "${sortRaw}". Use newest, rating, price-asc, price-desc, or name.`);
+  }
+  const freeOnly = hasFlag(parsed.flags, 'free');
+  const paidOnly = hasFlag(parsed.flags, 'paid');
+  if (freeOnly && paidOnly) {
+    throw new CliError('Pass either --free or --paid, not both.');
+  }
+  const priceFilter: PriceFilter = freeOnly ? 'free' : paidOnly ? 'paid' : 'all';
+
+  const limitRaw = stringFlag(parsed.flags, 'limit');
+  let limit: number | undefined;
+  if (limitRaw !== undefined) {
+    const parsedLimit = Number(limitRaw);
+    if (!Number.isInteger(parsedLimit) || parsedLimit <= 0) {
+      throw new CliError('--limit must be a positive integer.');
+    }
+    limit = parsedLimit;
+  }
+
+  const pageRaw = stringFlag(parsed.flags, 'page');
+  let page = 1;
+  if (pageRaw !== undefined) {
+    const parsedPage = Number(pageRaw);
+    if (!Number.isInteger(parsedPage) || parsedPage <= 0) {
+      throw new CliError('--page must be a positive integer.');
+    }
+    page = parsedPage;
+  }
+
+  const listings = await withSpinner(
+    'Loading Devstand marketplace...',
+    () => getCatalogue({ apiUrl: stringFlag(parsed.flags, 'api-url') }),
+    { silent: json, clearOnSuccess: true },
+  );
+  const filtered = filterAndSortListings(listings, {
+    type: typeFilter ?? null,
+    price: priceFilter,
+    sort: sortRaw ?? 'newest',
+  });
+  const effectiveSize = limit ?? filtered.length;
+  const pageSlice = paginateListings(filtered, page - 1, Math.max(1, effectiveSize));
+  const visible = limit !== undefined ? pageSlice.items : filtered;
+
+  if (json) {
+    printJson({
+      listings: visible,
+      total: filtered.length,
+      page: limit !== undefined ? pageSlice.page + 1 : 1,
+      totalPages: limit !== undefined ? pageSlice.totalPages : 1,
+    });
+    return;
+  }
+  if (isRichOutput(process.stdout)) {
+    const labels = [
+      typeFilter,
+      priceFilter !== 'all' ? priceFilter : null,
+      sortRaw && sortRaw !== 'newest' ? sortRaw : null,
+      limit !== undefined && pageSlice.totalPages > 1 ? `Page ${pageSlice.page + 1}/${pageSlice.totalPages}` : null,
+    ].filter(Boolean);
+    console.log(
+      renderCatalogueView(visible, {
+        filterLabel: labels.length > 0 ? labels.join(' · ') : undefined,
+        totalCount: filtered.length,
+      }),
+    );
+    return;
+  }
+  if (visible.length === 0) {
+    console.log('No published products were found.');
+    return;
+  }
+  console.log(
+    renderTable(
+      ['SLUG', 'TITLE', 'TYPE', 'AUTHOR', 'PRICE'],
+      visible.map((listing) => [
+        listing.href.replace(/^\/+/, ''),
+        listing.title,
+        listing.productType?.name ?? '-',
+        listing.author,
+        listing.price || (listing.isFree ? 'Free' : '-'),
+      ]),
+    ),
+  );
+}
+
+async function commandSearch(parsed: ParsedArgs): Promise<void> {
+  const query = parsed.positional.join(' ').trim();
+  if (!query) throw new CliError('Missing search query. Example: devstand search skywars');
+  const json = hasFlag(parsed.flags, 'json');
+
+  const result = await withSpinner(
+    `Searching Devstand for "${query}"...`,
+    () => searchMarketplace(query, { apiUrl: stringFlag(parsed.flags, 'api-url') }),
+    { silent: json, clearOnSuccess: true },
+  );
+
+  if (json) {
+    printJson({ query, ...result });
+    return;
+  }
+  if (isRichOutput(process.stdout)) {
+    console.log(renderSearchView(query, result));
+    return;
+  }
+  if (result.products.length === 0 && result.organizations.length === 0) {
+    console.log(`No marketplace results found for "${query}".`);
+    return;
+  }
+  if (result.products.length > 0) {
+    console.log(
+      renderTable(
+        ['ID', 'SLUG', 'TITLE', 'AUTHOR'],
+        result.products.map((hit) => [hit.id, hit.href.replace(/^\/+/, ''), hit.title, hit.subtitle ?? '-']),
+      ),
+    );
+  }
+  if (result.organizations.length > 0) {
+    console.log('\nOrganizations:');
+    console.log(
+      renderTable(
+        ['HANDLE', 'NAME'],
+        result.organizations.map((org) => [org.href.replace(/^\/+/, ''), org.title]),
+      ),
+    );
+  }
 }
 
 async function commandConfig(parsed: ParsedArgs): Promise<void> {
   if (parsed.positional.length > 0) throw new CliError('config does not accept positional arguments.');
   const stored = await loadStoredAuth();
+  const settings = await loadSettings();
   const overrides = endpointOverrides(parsed.flags);
   const config = stored
     ? resolveConfig(overrides, stored)
     : {
-        apiUrl: overrides.apiUrl ?? 'https://api.devstand.com/v1',
-        authUrl: overrides.authUrl ?? 'https://www.devstand.com/oauth/authorize',
+        apiUrl: overrides.apiUrl ?? DEFAULT_API_URL,
+        authUrl: overrides.authUrl ?? DEFAULT_AUTH_URL,
         clientId: overrides.clientId ?? DEFAULT_CLIENT_ID,
       };
   const output = {
@@ -440,12 +751,21 @@ async function commandConfig(parsed: ParsedArgs): Promise<void> {
     authUrl: config.authUrl,
     clientId: config.clientId,
     credentialsPath: authFilePath(),
+    settingsPath: settingsFilePath(),
+    defaultDownloadDir: settings.defaultDownloadDir,
+    colorMode: settings.colorMode,
+    clearHistory: settings.clearHistory,
+    checkSessionOnStart: settings.checkSessionOnStart,
     signedIn: Boolean(stored),
     accessTokenExpiresAt: stored ? new Date(stored.accessTokenExpiresAt).toISOString() : null,
     refreshTokenExpiresAt: stored ? new Date(stored.refreshTokenExpiresAt).toISOString() : null,
   };
   if (hasFlag(parsed.flags, 'json')) {
     printJson(output);
+    return;
+  }
+  if (isRichOutput(process.stdout)) {
+    console.log(renderConfigCard(output));
     return;
   }
   console.log(
@@ -470,7 +790,7 @@ async function dispatch(parsed: ParsedArgs): Promise<void> {
     return;
   }
   if (hasFlag(parsed.flags, 'help') || !parsed.command || parsed.command === 'help') {
-    console.log(helpText());
+    console.log(renderHelpScreen(VERSION));
     return;
   }
 
@@ -493,17 +813,32 @@ async function dispatch(parsed: ParsedArgs): Promise<void> {
     case 'download':
       await commandDownload(parsed);
       return;
+    case 'browse':
+      await commandBrowse(parsed);
+      return;
+    case 'search':
+      await commandSearch(parsed);
+      return;
     case 'config':
       await commandConfig(parsed);
       return;
+    case 'shell': {
+      const next = await runInteractiveShell({ canReturnToMenu: isInteractiveTerminal() });
+      if (next === 'menu' && isInteractiveTerminal()) {
+        await runInteractiveHome();
+      }
+      return;
+    }
     default:
       throw new CliError(`Unknown command "${parsed.command}". Run devstand help.`);
   }
 }
 
 export async function main(argv = process.argv.slice(2)): Promise<void> {
+  const settings = await loadSettings();
+  setColorModePreference(settings.colorMode);
   if (argv.length === 0) {
-    await runInteractiveShell();
+    await runInteractiveHome();
     return;
   }
   const parsed = parseArgs(argv);
@@ -514,7 +849,8 @@ const invokedPath = process.argv[1] ? pathToFileURL(resolvePath(process.argv[1])
 const isMain = (import.meta as ImportMeta & { main?: boolean }).main === true || import.meta.url === invokedPath;
 if (isMain) {
   main().catch((error) => {
-    printCommandError(error);
+    const json = process.argv.includes('--json');
+    printCommandError(error, json);
     process.exitCode = 1;
   });
 }
