@@ -950,6 +950,7 @@ Commands:
   browse                Browse published products on Devstand
   search <query>        Search products across the Devstand marketplace
   config                Show CLI endpoint and credential configuration
+  update                Install the latest published devstand-cli release
   shell                 Open the interactive command shell
   help                  Show this help
   version               Show the CLI version
@@ -1017,6 +1018,7 @@ Local API example:
     line(cmd('browse'), 'Browse published products on Devstand'),
     line(`${cmd('search')} ${muted('<query>')}`, 'Search products across the Devstand marketplace'),
     line(cmd('config'), 'Show CLI endpoint and credential configuration'),
+    line(cmd('update'), 'Install the latest published devstand-cli release'),
     line(cmd('shell'), 'Open the interactive command shell'),
     line(cmd('help'), 'Show this help'),
     line(cmd('version'), 'Show the CLI version'),

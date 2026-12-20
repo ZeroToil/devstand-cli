@@ -71,8 +71,24 @@ import {
   style,
   symbols,
 } from './ui';
+import {
+  availabilityFromCache,
+  primeUpdateCheck,
+  readUpdateCache,
+  renderUpdateBanner,
+  runSelfUpdate,
+  type UpdateAvailability,
+} from './update';
 
-type LandingAction = 'library' | 'marketplace' | 'account' | 'settings' | 'login' | 'shell' | 'exit';
+type LandingAction =
+  | 'update'
+  | 'library'
+  | 'marketplace'
+  | 'account'
+  | 'settings'
+  | 'login'
+  | 'shell'
+  | 'exit';
 
 export type MenuExitReason = 'exit' | 'shell';
 
@@ -1087,12 +1103,39 @@ export async function runInteractiveMenu(version: string): Promise<MenuExitReaso
       }
     }
 
+    let updateAvailability: UpdateAvailability | null = await primeUpdateCheck(version, {
+      command: null,
+      json: false,
+    });
+
     while (true) {
       const s = createStyler();
       renderHeader(version, state.profile, state.signedIn);
 
+      const cache = await readUpdateCache();
+      if (cache) {
+        updateAvailability = availabilityFromCache(version, cache);
+      }
+
+      if (updateAvailability?.updateAvailable) {
+        console.log(renderUpdateBanner(updateAvailability.currentVersion, updateAvailability.latestVersion));
+        console.log();
+      }
+
+      const updateOption: Array<{ value: LandingAction; label: string; hint?: string }> =
+        updateAvailability?.updateAvailable
+          ? [
+              {
+                value: 'update',
+                label: `Update to v${updateAvailability.latestVersion}`,
+                hint: `From v${updateAvailability.currentVersion}`,
+              },
+            ]
+          : [];
+
       const options: Array<{ value: LandingAction; label: string; hint?: string }> = state.signedIn
         ? [
+            ...updateOption,
             { value: 'library', label: 'Library', hint: 'Owned products, releases & downloads' },
             { value: 'marketplace', label: 'Marketplace', hint: 'Browse & search all Devstand products' },
             { value: 'account', label: 'Account', hint: state.profile ? state.profile.email : 'Profile & session' },
@@ -1101,6 +1144,7 @@ export async function runInteractiveMenu(version: string): Promise<MenuExitReaso
             { value: 'exit', label: 'Exit' },
           ]
         : [
+            ...updateOption,
             { value: 'login', label: 'Sign in', hint: 'Authenticate via browser (OAuth PKCE)' },
             { value: 'marketplace', label: 'Marketplace', hint: 'Browse & search all Devstand products' },
             { value: 'settings', label: 'Settings', hint: 'Download folder, colors & preferences' },
@@ -1118,6 +1162,18 @@ export async function runInteractiveMenu(version: string): Promise<MenuExitReaso
       }
 
       switch (action) {
+        case 'update': {
+          renderHeader(version, state.profile, state.signedIn);
+          try {
+            await runSelfUpdate(version);
+            const refreshed = await readUpdateCache();
+            updateAvailability = availabilityFromCache(version, refreshed);
+          } catch (error) {
+            log.error(formatError(error));
+          }
+          await pauseToMenu();
+          break;
+        }
         case 'library':
           await runLibraryHub(
             version,
