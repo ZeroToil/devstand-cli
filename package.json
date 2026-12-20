@@ -1,9 +1,13 @@
 {
   "name": "devstand-cli",
   "version": "0.2.1",
-  "description": "Command-line client for your Devstand buyer library",
+  "description": "Command-line client for Devstand: browse and search the marketplace, manage your buyer library, and download products you own",
   "type": "module",
   "license": "MIT",
+  "author": "ZeroToil LLC",
+  "bugs": {
+    "url": "https://github.com/ZeroToil/devstand-cli/issues"
+  },
   "engines": {
     "node": ">=20"
   },
@@ -15,6 +19,9 @@
   "keywords": [
     "devstand",
     "cli",
+    "marketplace",
+    "minecraft",
+    "plugins",
     "buyer",
     "library",
     "download",

@@ -2,7 +2,7 @@
 
 Cross-platform command-line client for the Devstand buyer library. Sign in in your browser, list products you own, inspect published releases, and download them from the terminal.
 
-Homepage: [devstand.com](https://www.devstand.com)
+Homepage: [devstand.com](https://www.devstand.com) · Developer docs: [devstand.com/developers](https://devstand.com/developers)
 
 ## Install
 
@@ -34,7 +34,7 @@ devstand releases my-plugin
 devstand download my-plugin --output downloads/
 ```
 
-Run `devstand` with no arguments in an interactive terminal to open the arrow-key menu (powered by `@clack/prompts`), browse your library with searchable product/release pickers, and download files with a live gradient progress bar. Run `devstand shell` (or select **Command shell** from the menu) for the classic `devstand>` REPL, where `menu` returns to the interactive menu and `exit` quits.
+Run `devstand` with no arguments in an interactive terminal to open the arrow-key menu, browse your library with searchable product and release pickers, and download files with progress feedback. Run `devstand shell` (or select **Command shell** from the menu) for the `devstand>` REPL, where `menu` returns to the interactive menu and `exit` quits.
 
 Styled tables, rounded cards, spinners, and colors automatically turn off when `--json` is passed, `NO_COLOR` is set, `CI` is enabled, or stdout/stderr is piped.
 
@@ -100,6 +100,8 @@ The config directory and credential file use restrictive permissions where the p
 | `DEVSTAND_CLIENT_ID` | Override the public OAuth client ID |
 | `DEVSTAND_API_URL` | API base URL (login and stored with credentials) |
 | `DEVSTAND_AUTH_URL` | Marketplace authorize URL for login |
+| `DEVSTAND_CONFIG_DIR` | Override the directory for `auth.json` and related local state |
+| `DEVSTAND_NO_UPDATE_CHECK` | Set to `1` or `true` to disable automatic update notices |
 | `DEVSTAND_DEBUG=1` | Print stack traces for unexpected errors |
 
 Local development example:
@@ -133,6 +135,14 @@ bun run build:linux:arm64
 bun run build:macos
 bun run build:macos:x64
 ```
+
+## Contributing
+
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+## Security
+
+To report a security issue privately, follow [SECURITY.md](SECURITY.md). Do not file public issues for vulnerabilities.
 
 ## License
 
