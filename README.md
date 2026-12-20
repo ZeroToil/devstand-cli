@@ -59,6 +59,7 @@ devstand download 42 --release 018f... --output plugin.jar --force
 | `browse` | Browse published products across Devstand |
 | `search <query>` | Search products across the Devstand marketplace |
 | `config` | Show endpoint and credential configuration |
+| `update` | Install the latest published `devstand-cli` release (npm, bun, pnpm, or standalone binary) |
 | `shell` | Open the interactive command shell |
 | `help` | Show help |
 | `version` | Show CLI version |
@@ -70,6 +71,8 @@ Browse options: `--type <slug>`, `--sort <newest|rating|price-asc|price-desc|nam
 In the interactive menu, **Marketplace → Browse catalog** opens a live paginated browser with arrow-key navigation (`↑`/`↓`), mouse click support, page flipping (`←`/`→`), live search (`/`), type tabs (`t` / `Tab`), price filter (`f`), sort cycling (`s`), claim (`g`), claim & download (`d`) for free products, copy slug (`c`), quick open on `devstand.com` (`o` / `Enter`), and `?` for all shortcuts.
 
 Search works without signing in as well: `devstand search xeno`.
+
+When a newer CLI version is published, the interactive menu and command output can show a short update notice. Run `devstand update` to upgrade, or set `DEVSTAND_NO_UPDATE_CHECK=1` to disable automatic checks.
 
 Login options: `--no-open`, `--client-id`, `--api-url`, `--auth-url`.
 

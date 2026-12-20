@@ -59,6 +59,12 @@ import {
 } from './ui';
 import { filterAndSortListings, paginateListings, type PriceFilter, type SortMode } from './browser';
 import { runInteractiveMenu } from './interactive';
+import {
+  primeUpdateCheck,
+  printUpdateNoticeIfNeeded,
+  runSelfUpdate,
+  type UpdateAvailability,
+} from './update';
 import packageJson from '../package.json';
 
 export { formatBytes };
@@ -202,6 +208,7 @@ function interactiveCompleter(line: string): [string[], string] {
     'clear',
     'help',
     'version',
+    'update',
     'menu',
     'exit',
     'quit',
@@ -854,6 +861,13 @@ async function commandSearch(parsed: ParsedArgs): Promise<void> {
   }
 }
 
+async function commandUpdate(parsed: ParsedArgs): Promise<void> {
+  if (parsed.positional.length > 0) throw new CliError('update does not accept positional arguments.');
+  const json = hasFlag(parsed.flags, 'json');
+  if (json) throw new CliError('update does not support --json.');
+  await runSelfUpdate(VERSION);
+}
+
 async function commandConfig(parsed: ParsedArgs): Promise<void> {
   if (parsed.positional.length > 0) throw new CliError('config does not accept positional arguments.');
   const stored = await loadStoredAuth();
@@ -945,6 +959,9 @@ async function dispatch(parsed: ParsedArgs): Promise<void> {
     case 'config':
       await commandConfig(parsed);
       return;
+    case 'update':
+      await commandUpdate(parsed);
+      return;
     case 'shell': {
       const next = await runInteractiveShell({ canReturnToMenu: isInteractiveTerminal() });
       if (next === 'menu' && isInteractiveTerminal()) {
@@ -957,6 +974,8 @@ async function dispatch(parsed: ParsedArgs): Promise<void> {
   }
 }
 
+const COMMANDS_WITHOUT_UPDATE_NOTICE = new Set(['update', 'help', 'version', 'shell']);
+
 export async function main(argv = process.argv.slice(2)): Promise<void> {
   const settings = await loadSettings();
   setColorModePreference(settings.colorMode);
@@ -965,7 +984,18 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     return;
   }
   const parsed = parseArgs(argv);
+  let updateAvailability: UpdateAvailability | null = null;
+  if (!hasFlag(parsed.flags, 'help') && parsed.command !== 'help') {
+    updateAvailability = await primeUpdateCheck(VERSION, {
+      command: parsed.command,
+      json: hasFlag(parsed.flags, 'json'),
+    });
+  }
   await dispatch(parsed);
+  const command = parsed.command ?? (hasFlag(parsed.flags, 'help') ? 'help' : null);
+  if (command && !COMMANDS_WITHOUT_UPDATE_NOTICE.has(command)) {
+    printUpdateNoticeIfNeeded(updateAvailability);
+  }
 }
 
 const invokedPath = process.argv[1] ? pathToFileURL(resolvePath(process.argv[1])).href : null;
