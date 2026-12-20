@@ -361,14 +361,41 @@ function packageManagerCommand(method: Exclude<InstallMethod, 'standalone' | 'un
   }
 }
 
+function packageManagerErrorSummary(stderr: string, stdout: string, maxChars = 480): string {
+  const source = stderr.trim() || stdout.trim();
+  if (!source) return '';
+  const lines = source.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const tail = lines.slice(-6).join('\n').trim();
+  if (tail.length <= maxChars) return tail;
+  return `${tail.slice(0, maxChars).trimEnd()}...`;
+}
+
 export function runPackageManagerUpdate(method: Exclude<InstallMethod, 'standalone' | 'unknown'>): Promise<void> {
   const { command, args } = packageManagerCommand(method);
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: 'inherit', shell: process.platform === 'win32' });
+    const child = spawn(command, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: process.platform === 'win32',
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      stderrChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
     child.on('error', (error) => reject(error));
     child.on('close', (code) => {
-      if (code === 0) resolve();
-      else reject(new CliError(`${command} exited with code ${code ?? 'unknown'}.`));
+      if (code === 0) {
+        resolve();
+        return;
+      }
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const summary = packageManagerErrorSummary(stderr, stdout);
+      const base = `${command} exited with code ${code ?? 'unknown'}.`;
+      reject(new CliError(summary ? `${base} ${summary}` : base));
     });
   });
 }
