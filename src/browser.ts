@@ -488,7 +488,7 @@ export function buildBrowserLayout(
     '',
   ];
 
-  // Item list (inline price directly after title ONLY when paid — no right-aligned "Free"!)
+  // Item list: inline price after title when paid; omit right-aligned "Free" label
   if (filtered.length === 0) {
     lines.push(`  ${s.hex(PALETTE.muted)('No products match the current filters.')}`);
     lines.push(`  ${s.hex(PALETTE.muted)('Press Esc or click All / price to reset.')}`);
